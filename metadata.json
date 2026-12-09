@@ -1,0 +1,6 @@
+{
+  "name": "Atelier Catalog — Trình xem Menu & Catalog PDF",
+  "description": "Nền tảng trình diễn catalog và thực đơn nhà hàng khách sạn từ file PDF với hiệu ứng lật trang sách 3D, thu phóng chi tiết và chia sẻ liên kết chỉ xem.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
