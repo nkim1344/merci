@@ -301,7 +301,7 @@ export default function App() {
   return (
     <div
       ref={appShellRef}
-      className="h-[100dvh] w-full flex flex-col overflow-hidden bg-[#F6F2EB] text-[#1C1817]"
+      className="app-shell-height w-full flex flex-col overflow-hidden bg-[#F6F2EB] text-[#1C1817]"
     >
       {/* Top Bar (3-zone editorial contract; hidden when in Fullview mode) */}
       {!isFullview && (

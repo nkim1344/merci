@@ -1,9 +1,57 @@
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type {PDFDocumentLoadingTask, PDFDocumentProxy} from 'pdfjs-dist';
+import './polyfills';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
+import type {PDFDocumentLoadingTask, PDFDocumentProxy} from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type {PdfPageInfo} from '../types';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+let cachedSupportsWebp: boolean | null = null;
+function supportsCanvasWebp(): boolean {
+  if (cachedSupportsWebp !== null) return cachedSupportsWebp;
+  try {
+    const testCanvas = document.createElement('canvas');
+    testCanvas.width = 1;
+    testCanvas.height = 1;
+    cachedSupportsWebp = testCanvas
+      .toDataURL('image/webp')
+      .startsWith('data:image/webp');
+  } catch {
+    cachedSupportsWebp = false;
+  }
+  return cachedSupportsWebp;
+}
+
+function canvasToBlobWithFallback(
+  canvas: HTMLCanvasElement,
+  mimeType: string,
+  quality: number,
+): Promise<Blob> {
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (result) => {
+        if (result) {
+          resolve(result);
+          return;
+        }
+        if (mimeType !== 'image/jpeg') {
+          canvas.toBlob(
+            (jpegResult) => {
+              if (jpegResult) resolve(jpegResult);
+              else reject(new Error('Không thể tạo ảnh trang PDF'));
+            },
+            'image/jpeg',
+            0.9,
+          );
+          return;
+        }
+        reject(new Error('Không thể tạo ảnh trang PDF'));
+      },
+      mimeType,
+      quality,
+    );
+  });
+}
 
 export type RenderTier = 'thumb' | 'standard' | 'hiRes';
 
@@ -193,16 +241,12 @@ export class PdfCatalogRenderer {
         throw new Error('Renderer destroyed');
       }
 
-      const blob = await new Promise<Blob>((resolve, reject) => {
-        canvas.toBlob(
-          (result) => {
-            if (result) resolve(result);
-            else reject(new Error('Không thể tạo ảnh trang PDF'));
-          },
-          tier === 'thumb' ? 'image/jpeg' : 'image/webp',
-          tier === 'thumb' ? 0.82 : 0.94,
-        );
-      });
+      const useWebp = tier !== 'thumb' && supportsCanvasWebp();
+      const blob = await canvasToBlobWithFallback(
+        canvas,
+        useWebp ? 'image/webp' : 'image/jpeg',
+        tier === 'thumb' ? 0.82 : useWebp ? 0.94 : 0.9,
+      );
 
       canvas.width = 0;
       canvas.height = 0;

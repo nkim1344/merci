@@ -142,9 +142,18 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
       }
     };
     updateSize();
-    const ro = new ResizeObserver(updateSize);
-    ro.observe(el);
-    return () => ro.disconnect();
+    window.addEventListener('resize', updateSize);
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(updateSize);
+      ro.observe(el);
+      return () => {
+        ro.disconnect();
+        window.removeEventListener('resize', updateSize);
+      };
+    }
+    return () => {
+      window.removeEventListener('resize', updateSize);
+    };
   }, []);
 
   // Clamp pan cleanly inside zoomed viewport
