@@ -126,6 +126,17 @@ export default function App() {
     [catalogs, selectedCatalogId],
   );
 
+  // Sync browser tab title with the active catalog
+  useEffect(() => {
+    if (currentCatalog?.title) {
+      document.title = currentCatalog.venue
+        ? `${currentCatalog.title} — ${currentCatalog.venue}`
+        : currentCatalog.title;
+    } else {
+      document.title = "Merci's Catalog";
+    }
+  }, [currentCatalog?.title, currentCatalog?.venue]);
+
   // Load PDF whenever active catalog or its updatedAt timestamp changes
   useEffect(() => {
     if (!currentCatalog) return;
