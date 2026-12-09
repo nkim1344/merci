@@ -84,6 +84,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
   pdfError,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const zoomLayerRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState({width: 1100, height: 700});
   const [flipState, setFlipState] = useState<FlipState | null>(null);
   const flipFallbackTimerRef = useRef<number | null>(null);
@@ -92,10 +93,20 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
   // Live horizontal drag-peel feedback when at 1x zoom
   const [dragPeelDeg, setDragPeelDeg] = useState<number>(0);
 
-  // Zoom & Pan state
-  const [zoom, setZoom] = useState<number>(1);
-  const [pan, setPan] = useState<{x: number; y: number}>({x: 0, y: 0});
+  // High-FPS rAF Zoom & Pan state (direct DOM transform + synced UI percentage)
+  const currentTransformRef = useRef({zoom: 1, x: 0, y: 0});
+  const targetTransformRef = useRef({zoom: 1, x: 0, y: 0});
+  const rafIdRef = useRef<number | null>(null);
+  const immediateModeRef = useRef(false);
+
+  const [displayZoom, setDisplayZoom] = useState<number>(100);
   const [isDragging, setIsDragging] = useState(false);
+
+  // Ambient blurred background crossfade URLs
+  const [ambientLayerA, setAmbientLayerA] = useState<string | null>(null);
+  const [ambientLayerB, setAmbientLayerB] = useState<string | null>(null);
+  const [activeAmbientSlot, setActiveAmbientSlot] = useState<'A' | 'B'>('A');
+  const lastAmbientUrlRef = useRef<string | null>(null);
 
   // Pointer/Touch tracking refs
   const activePointers = useRef(new Map<number, {x: number; y: number}>());
@@ -120,7 +131,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
   );
   const currentSpread = spreads[currentSpreadIndex] ?? {left: null, right: null};
 
-  // Observe stage container size for crisp aspect-ratio fitting
+  // Observe stage container size
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -150,39 +161,127 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
     [stageSize.width, stageSize.height],
   );
 
-  const resetZoom = useCallback(() => {
-    setZoom(1);
-    setPan({x: 0, y: 0});
+  // Smooth 60/120fps rAF interpolation loop for butter-smooth zoom & pan
+  const runZoomFrame = useCallback(() => {
+    const curr = currentTransformRef.current;
+    const target = targetTransformRef.current;
+    const lerp = immediateModeRef.current ? 1 : 0.24;
+
+    const dz = target.zoom - curr.zoom;
+    const dx = target.x - curr.x;
+    const dy = target.y - curr.y;
+
+    if (
+      Math.abs(dz) < 0.0015 &&
+      Math.abs(dx) < 0.35 &&
+      Math.abs(dy) < 0.35
+    ) {
+      curr.zoom = target.zoom;
+      curr.x = target.x;
+      curr.y = target.y;
+      rafIdRef.current = null;
+    } else {
+      curr.zoom += dz * lerp;
+      curr.x += dx * lerp;
+      curr.y += dy * lerp;
+      rafIdRef.current = window.requestAnimationFrame(runZoomFrame);
+    }
+
+    if (zoomLayerRef.current) {
+      zoomLayerRef.current.style.transform = `translate3d(${curr.x.toFixed(2)}px, ${curr.y.toFixed(2)}px, 0) scale(${curr.zoom.toFixed(4)})`;
+    }
   }, []);
 
+  const scheduleZoomTransform = useCallback(
+    (nextZoom: number, nextX: number, nextY: number, immediate = false) => {
+      immediateModeRef.current = immediate;
+      targetTransformRef.current = {zoom: nextZoom, x: nextX, y: nextY};
+
+      const pct = Math.round(nextZoom * 100);
+      setDisplayZoom((prev) => (prev === pct ? prev : pct));
+
+      if (rafIdRef.current === null) {
+        rafIdRef.current = window.requestAnimationFrame(runZoomFrame);
+      }
+    },
+    [runZoomFrame],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+      }
+    };
+  }, []);
+
+  const resetZoom = useCallback(
+    (immediate = false) => {
+      scheduleZoomTransform(1, 0, 0, immediate);
+    },
+    [scheduleZoomTransform],
+  );
+
   const applyZoom = useCallback(
-    (nextZoom: number, focalClientX?: number, focalClientY?: number) => {
-      const clampedZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(nextZoom.toFixed(2))));
+    (
+      nextZoom: number,
+      focalClientX?: number,
+      focalClientY?: number,
+      immediate = false,
+    ) => {
+      const clampedZoom = Math.max(
+        MIN_ZOOM,
+        Math.min(MAX_ZOOM, Number(nextZoom.toFixed(3))),
+      );
       if (clampedZoom <= 1.02) {
-        setZoom(1);
-        setPan({x: 0, y: 0});
+        scheduleZoomTransform(1, 0, 0, immediate);
         return;
       }
 
-      if (focalClientX !== undefined && focalClientY !== undefined && stageRef.current) {
+      const base = targetTransformRef.current;
+      if (
+        focalClientX !== undefined &&
+        focalClientY !== undefined &&
+        stageRef.current
+      ) {
         const rect = stageRef.current.getBoundingClientRect();
         const cx = focalClientX - (rect.left + rect.width / 2);
         const cy = focalClientY - (rect.top + rect.height / 2);
-        const ratio = clampedZoom / zoom;
-        const nextX = cx - (cx - pan.x) * ratio;
-        const nextY = cy - (cy - pan.y) * ratio;
-        setZoom(clampedZoom);
-        setPan(clampPan(nextX, nextY, clampedZoom));
+        const ratio = clampedZoom / Math.max(1, base.zoom);
+        const rawX = cx - (cx - base.x) * ratio;
+        const rawY = cy - (cy - base.y) * ratio;
+        const clamped = clampPan(rawX, rawY, clampedZoom);
+        scheduleZoomTransform(clampedZoom, clamped.x, clamped.y, immediate);
       } else {
-        setZoom(clampedZoom);
-        setPan((prev) => clampPan(prev.x, prev.y, clampedZoom));
+        const clamped = clampPan(base.x, base.y, clampedZoom);
+        scheduleZoomTransform(clampedZoom, clamped.x, clamped.y, immediate);
       }
     },
-    [clampPan, pan.x, pan.y, zoom],
+    [clampPan, scheduleZoomTransform],
   );
 
+  // Native non-passive wheel listener for smooth zero-jitter wheel/trackpad zoom
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+
+    const onWheel = (e: WheelEvent) => {
+      if (loadingPdf || totalPages === 0) return;
+      e.preventDefault();
+
+      // Trackpad pinch sets ctrlKey; normal mouse wheel zooms smoothly too
+      const sensitivity = e.ctrlKey ? 0.01 : 0.0022;
+      const factor = Math.exp(-e.deltaY * sensitivity);
+      const nextZoom = targetTransformRef.current.zoom * factor;
+      applyZoom(nextZoom, e.clientX, e.clientY, false);
+    };
+
+    el.addEventListener('wheel', onWheel, {passive: false});
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [applyZoom, loadingPdf, totalPages]);
+
   // Request and pre-decode adjacent pages so flip animations run at 60fps
-  const wantHiRes = zoom > 1.35;
+  const wantHiRes = displayZoom > 125;
   useEffect(() => {
     if (totalPages === 0) return;
     const toLoad = new Set<number>();
@@ -205,7 +304,6 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
     const pageList = Array.from(toLoad);
     requestPages(pageList, wantHiRes);
 
-    // Pre-decode cached image textures off-thread for stutter-free flipping
     pageList.forEach((p) => {
       const url = getPageUrl(p, wantHiRes);
       if (url && !decodedUrlsRef.current.has(url)) {
@@ -225,6 +323,39 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
     totalPages,
     wantHiRes,
   ]);
+
+  // Smooth crossfade ambient blurred background whenever visible page changes
+  const ambientTargetPage = useMemo(() => {
+    if (flipState) {
+      return flipState.mode === 'single'
+        ? flipState.toSingle
+        : (flipState.toSpread.right ?? flipState.toSpread.left ?? currentPage);
+    }
+    if (effectiveLayout === 'spread') {
+      return currentSpread.right ?? currentSpread.left ?? currentPage;
+    }
+    return currentPage;
+  }, [currentPage, currentSpread, effectiveLayout, flipState]);
+
+  const ambientPageUrl = loadingPdf || totalPages === 0 ? null : getPageUrl(ambientTargetPage, false) || null;
+  useEffect(() => {
+    if (loadingPdf || totalPages === 0) {
+      lastAmbientUrlRef.current = null;
+      setAmbientLayerA(null);
+      setAmbientLayerB(null);
+      return;
+    }
+    if (!ambientPageUrl || ambientPageUrl === lastAmbientUrlRef.current) return;
+    lastAmbientUrlRef.current = ambientPageUrl;
+
+    if (activeAmbientSlot === 'A') {
+      setAmbientLayerB(ambientPageUrl);
+      setActiveAmbientSlot('B');
+    } else {
+      setAmbientLayerA(ambientPageUrl);
+      setActiveAmbientSlot('A');
+    }
+  }, [activeAmbientSlot, ambientPageUrl, loadingPdf, totalPages]);
 
   useEffect(() => {
     return () => {
@@ -264,7 +395,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
         return;
       }
 
-      resetZoom();
+      resetZoom(true);
 
       const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
       if (effectiveLayout === 'spread') {
@@ -290,7 +421,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
 
         flipFallbackTimerRef.current = window.setTimeout(() => {
           commitFlip(targetPage);
-        }, 660);
+        }, 680);
       } else {
         const targetPage = direction === 'next' ? currentPage + 1 : currentPage - 1;
         if (reducedMotion) {
@@ -311,7 +442,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
 
         flipFallbackTimerRef.current = window.setTimeout(() => {
           commitFlip(targetPage);
-        }, 580);
+        }, 640);
       }
     },
     [
@@ -349,29 +480,43 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
         triggerFlip('prev');
       } else if (e.key === '=' || e.key === '+') {
         e.preventDefault();
-        applyZoom(zoom + 0.5);
+        applyZoom(targetTransformRef.current.zoom * 1.35);
       } else if (e.key === '-') {
         e.preventDefault();
-        applyZoom(zoom - 0.5);
+        applyZoom(targetTransformRef.current.zoom / 1.35);
       } else if (e.key === '0') {
         e.preventDefault();
         resetZoom();
-      } else if (e.key === 'Escape' && zoom > 1) {
+      } else if (e.key === 'Escape' && targetTransformRef.current.zoom > 1.02) {
         e.preventDefault();
         resetZoom();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [applyZoom, resetZoom, triggerFlip, zoom]);
+  }, [applyZoom, resetZoom, triggerFlip]);
 
-  // Compute exact pixel size of a single book page inside stageSize
+  // Compute full-view page sizing that maximizes available viewport area
   const pageBox = useMemo(() => {
     const refPage = pages[currentPage - 1] ?? pages[0];
     const ratio = refPage?.aspectRatio ?? 0.75;
     const isMobileViewport = stageSize.width < 640;
-    const padX = isFullview ? (isMobileViewport ? 8 : 36) : isMobileViewport ? 16 : 84;
-    const padY = isFullview ? (isMobileViewport ? 16 : 36) : isMobileViewport ? 20 : 52;
+    const padX = isFullview
+      ? isMobileViewport
+        ? 0
+        : 12
+      : isMobileViewport
+        ? 4
+        : effectiveLayout === 'spread'
+          ? 28
+          : 16;
+    const padY = isFullview
+      ? isMobileViewport
+        ? 0
+        : 8
+      : isMobileViewport
+        ? 6
+        : 14;
     const availW = Math.max(220, stageSize.width - padX);
     const availH = Math.max(220, stageSize.height - padY);
 
@@ -401,32 +546,26 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
     };
   }, [currentPage, effectiveLayout, isFullview, pages, stageSize.height, stageSize.width]);
 
-  // Wheel zoom
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (e.ctrlKey || e.metaKey || zoom > 1.02) {
-      e.preventDefault();
-      const delta = -e.deltaY * 0.0025;
-      applyZoom(zoom + delta, e.clientX, e.clientY);
-    }
-  };
-
-  // Unified pointer handlers (Pan, Pinch-to-Zoom, Double-Tap Zoom, Live Peel Swipe-to-Flip)
+  // Unified pointer handlers (1:1 Drag Pan, Pinch-to-Zoom, Double-Tap Zoom, Live Peel Swipe)
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     (e.currentTarget as HTMLDivElement).setPointerCapture?.(e.pointerId);
     activePointers.current.set(e.pointerId, {x: e.clientX, y: e.clientY});
     didMoveRef.current = false;
 
+    const currentZ = targetTransformRef.current.zoom;
+    const currentP = targetTransformRef.current;
+
     if (activePointers.current.size === 2) {
       const pts = Array.from(activePointers.current.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       pinchOrigin.current = {
         dist: Math.max(10, dist),
-        zoom,
+        zoom: currentZ,
         midX: (pts[0].x + pts[1].x) / 2,
         midY: (pts[0].y + pts[1].y) / 2,
-        panX: pan.x,
-        panY: pan.y,
+        panX: currentP.x,
+        panY: currentP.y,
       };
       dragOrigin.current = null;
       swipeStart.current = null;
@@ -434,13 +573,13 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
       return;
     }
 
-    if (zoom > 1.02) {
+    if (currentZ > 1.02) {
       setIsDragging(true);
       dragOrigin.current = {
         x: e.clientX,
         y: e.clientY,
-        panX: pan.x,
-        panY: pan.y,
+        panX: currentP.x,
+        panY: currentP.y,
       };
     } else if (!flipState) {
       swipeStart.current = {x: e.clientX, y: e.clientY, time: Date.now()};
@@ -458,11 +597,10 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
       const scaleFactor = dist / pinchOrigin.current.dist;
       const nextZoom = Math.max(
         MIN_ZOOM,
-        Math.min(MAX_ZOOM, Number((pinchOrigin.current.zoom * scaleFactor).toFixed(2))),
+        Math.min(MAX_ZOOM, pinchOrigin.current.zoom * scaleFactor),
       );
       if (nextZoom <= 1.02) {
-        setZoom(1);
-        setPan({x: 0, y: 0});
+        scheduleZoomTransform(1, 0, 0, true);
       } else if (stageRef.current) {
         const rect = stageRef.current.getBoundingClientRect();
         const cx = pinchOrigin.current.midX - (rect.left + rect.width / 2);
@@ -470,23 +608,28 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
         const ratio = nextZoom / pinchOrigin.current.zoom;
         const nextX = cx - (cx - pinchOrigin.current.panX) * ratio;
         const nextY = cy - (cy - pinchOrigin.current.panY) * ratio;
-        setZoom(nextZoom);
-        setPan(clampPan(nextX, nextY, nextZoom));
+        const clamped = clampPan(nextX, nextY, nextZoom);
+        scheduleZoomTransform(nextZoom, clamped.x, clamped.y, true);
       }
       return;
     }
 
-    if (zoom > 1.02 && dragOrigin.current) {
+    const currentZ = targetTransformRef.current.zoom;
+    if (currentZ > 1.02 && dragOrigin.current) {
       const dx = e.clientX - dragOrigin.current.x;
       const dy = e.clientY - dragOrigin.current.y;
       if (Math.hypot(dx, dy) > 4) didMoveRef.current = true;
-      setPan(clampPan(dragOrigin.current.panX + dx, dragOrigin.current.panY + dy, zoom));
+      const clamped = clampPan(
+        dragOrigin.current.panX + dx,
+        dragOrigin.current.panY + dy,
+        currentZ,
+      );
+      scheduleZoomTransform(currentZ, clamped.x, clamped.y, true);
     } else if (swipeStart.current && !flipState) {
       const dx = e.clientX - swipeStart.current.x;
       const dy = e.clientY - swipeStart.current.y;
       if (Math.hypot(dx, dy) > 8) didMoveRef.current = true;
 
-      // Subtle interactive page-lift feedback while swiping left/right in single folio mode
       if (
         effectiveLayout === 'single' &&
         Math.abs(dx) > Math.abs(dy) &&
@@ -494,7 +637,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
         canGoNext
       ) {
         const ratio = Math.min(1, Math.abs(dx) / Math.max(160, pageBox.pageWidth * 0.7));
-        setDragPeelDeg(-ratio * 32);
+        setDragPeelDeg(-ratio * 28);
       } else {
         setDragPeelDeg(0);
       }
@@ -514,8 +657,10 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
       dragOrigin.current = null;
       swipeStart.current = null;
 
+      const currentZ = targetTransformRef.current.zoom;
+
       // Swipe-to-flip when at 1x zoom
-      if (zoom <= 1.02 && startSwipe) {
+      if (currentZ <= 1.02 && startSwipe) {
         const dx = e.clientX - startSwipe.x;
         const dy = e.clientY - startSwipe.y;
         const elapsed = Date.now() - startSwipe.time;
@@ -537,7 +682,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
           Math.hypot(e.clientX - prevTap.x, e.clientY - prevTap.y) < 32
         ) {
           lastTapRef.current = null;
-          if (zoom > 1.05) {
+          if (currentZ > 1.05) {
             resetZoom();
           } else {
             applyZoom(2.25, e.clientX, e.clientY);
@@ -546,7 +691,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
         }
         lastTapRef.current = {time: now, x: e.clientX, y: e.clientY};
 
-        if (zoom <= 1.02 && stageRef.current && e.pointerType !== 'mouse') {
+        if (currentZ <= 1.02 && stageRef.current && e.pointerType !== 'mouse') {
           const rect = stageRef.current.getBoundingClientRect();
           const relX = (e.clientX - rect.left) / rect.width;
           if (relX < 0.2 && canGoPrev) {
@@ -577,7 +722,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
         ? 'linear-gradient(to left, rgba(16,12,10,0.22) 0%, rgba(16,12,10,0.06) 6%, transparent 18%)'
         : side === 'right'
           ? 'linear-gradient(to right, rgba(16,12,10,0.22) 0%, rgba(16,12,10,0.06) 6%, transparent 18%)'
-          : 'linear-gradient(to right, rgba(16,12,10,0.16) 0%, transparent 6%)';
+          : 'linear-gradient(to right, rgba(16,12,10,0.14) 0%, transparent 5%)';
 
     return (
       <div className="relative w-full h-full bg-[#FAF8F4] overflow-hidden select-none">
@@ -611,7 +756,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
           <div className="w-10 h-10 rounded-full border-2 border-stone-300 border-t-[#7B3D52] animate-spin" />
           <div>
             <p className="font-editorial text-2xl font-medium">Đang chuẩn bị ấn phẩm</p>
-            <p className="text-sm opacity-70 mt-1">Đang xử lý các trang catalog với độ phân giải cao…</p>
+            <p className="text-sm opacity-75 mt-1">Đang xử lý các trang catalog với độ phân giải cao…</p>
           </div>
         </div>
       );
@@ -619,7 +764,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
 
     if (pdfError) {
       return (
-        <div className="max-w-md mx-auto rounded-2xl border border-stone-300/60 bg-white/90 text-stone-900 p-6 text-center shadow-sm">
+        <div className="max-w-md mx-auto rounded-2xl border border-stone-300/60 bg-white/95 text-stone-900 p-6 text-center shadow-sm">
           <FileText className="w-8 h-8 mx-auto text-[#7B3D52] mb-3" />
           <p className="font-editorial text-2xl font-semibold">Không thể hiển thị PDF</p>
           <p className="text-sm text-stone-600 mt-2">{pdfError}</p>
@@ -666,10 +811,9 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
                 : 'translateX(0px)',
           }}
         >
-          {/* Base Left Page */}
           {baseLeft !== null && (
             <div
-              className="absolute top-0 left-0 h-full overflow-hidden rounded-l-[3px] book-stack-left"
+              className="absolute top-0 left-0 h-full overflow-hidden rounded-l-[2px] book-stack-left"
               style={{width: `${pageBox.pageWidth}px`}}
             >
               {renderPageFace(baseLeft, 'left')}
@@ -679,10 +823,9 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
             </div>
           )}
 
-          {/* Base Right Page */}
           {baseRight !== null && (
             <div
-              className="absolute top-0 right-0 h-full overflow-hidden rounded-r-[3px] book-stack-right"
+              className="absolute top-0 right-0 h-full overflow-hidden rounded-r-[2px] book-stack-right"
               style={{width: `${pageBox.pageWidth}px`}}
             >
               {renderPageFace(baseRight, 'right')}
@@ -692,7 +835,6 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
             </div>
           )}
 
-          {/* Turning 3D Leaf */}
           {flipState?.mode === 'spread' && (
             <div
               onAnimationEnd={() => commitFlip(targetSpreadPage)}
@@ -709,7 +851,6 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
                 zIndex: 20,
               }}
             >
-              {/* Front of turning leaf */}
               <div className="absolute inset-0 book-leaf-face overflow-hidden shadow-2xl">
                 {renderPageFace(
                   flipState.direction === 'next'
@@ -719,7 +860,6 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
                 )}
                 <div className="absolute inset-0 bg-black pointer-events-none animate-leaf-front-shade" />
               </div>
-              {/* Back of turning leaf */}
               <div className="absolute inset-0 book-leaf-face-back overflow-hidden shadow-2xl">
                 {renderPageFace(
                   flipState.direction === 'next'
@@ -735,7 +875,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
       );
     }
 
-    // Single Page Folio Mode (Mobile Fullview + Landscape Catalogs)
+    // Single Page Folio Mode (Fullview + Mobile + Landscape)
     const isFlippingNext = flipState?.mode === 'single' && flipState.direction === 'next';
     const isFlippingPrev = flipState?.mode === 'single' && flipState.direction === 'prev';
     const isLivePeeling = !flipState && dragPeelDeg < -1;
@@ -760,9 +900,8 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
           height: `${pageBox.pageHeight}px`,
         }}
       >
-        {/* Underlying Page */}
         <div
-          className={`absolute inset-0 rounded-[4px] overflow-hidden book-folio-shadow ${
+          className={`absolute inset-0 rounded-[3px] overflow-hidden book-folio-shadow ${
             isFlippingNext
               ? 'animate-folio-under-next'
               : isFlippingPrev
@@ -779,7 +918,6 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
           )}
         </div>
 
-        {/* Live Swipe-Peel Overlay OR Animated Turning Folio Leaf */}
         {(flipState?.mode === 'single' || isLivePeeling) && (
           <div
             onAnimationEnd={() => {
@@ -787,7 +925,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
                 commitFlip(flipState.toSingle);
               }
             }}
-            className={`absolute inset-0 rounded-[4px] overflow-hidden book-leaf-3d pointer-events-none shadow-2xl ${
+            className={`absolute inset-0 rounded-[3px] overflow-hidden book-leaf-3d pointer-events-none shadow-2xl ${
               isFlippingNext
                 ? 'animate-folio-out-next'
                 : isFlippingPrev
@@ -805,7 +943,6 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
             }}
           >
             {renderPageFace(turningPage, 'single')}
-            {/* Soft fold highlight & edge shadow on the turning sheet */}
             <div
               className="absolute inset-0 pointer-events-none"
               style={{
@@ -834,6 +971,8 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
       ? 'bg-[#151211] text-[#F5EFE6]'
       : 'bg-[#EDE6DA] text-[#1C1817]';
 
+  const isZoomed = displayZoom > 103;
+
   return (
     <div
       className={`relative w-full h-full flex flex-col overflow-hidden transition-colors duration-300 ${stageBgClass}`}
@@ -841,41 +980,73 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
       {/* Main Interactive Reading Stage */}
       <div
         ref={stageRef}
-        onWheel={handleWheel}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
         className={`relative flex-1 w-full h-full flex items-center justify-center overflow-hidden touch-none ${
-          zoom > 1.02 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
+          isZoomed ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
         }`}
       >
-        <div
-          className="absolute inset-0 pointer-events-none"
-          style={{
-            background:
+        {/* Ambient Blurred Page-Matched Backdrop (Dual-slot smooth crossfade) */}
+        <div className="absolute inset-0 overflow-hidden pointer-events-none" aria-hidden="true">
+          {ambientLayerA && (
+            <img
+              src={ambientLayerA}
+              alt=""
+              referrerPolicy="no-referrer"
+              className={`absolute inset-0 w-full h-full object-cover scale-125 blur-[64px] saturate-[1.35] transition-opacity duration-700 ease-out ${
+                activeAmbientSlot === 'A'
+                  ? backdrop === 'dark'
+                    ? 'opacity-45'
+                    : 'opacity-75'
+                  : 'opacity-0'
+              }`}
+            />
+          )}
+          {ambientLayerB && (
+            <img
+              src={ambientLayerB}
+              alt=""
+              referrerPolicy="no-referrer"
+              className={`absolute inset-0 w-full h-full object-cover scale-125 blur-[64px] saturate-[1.35] transition-opacity duration-700 ease-out ${
+                activeAmbientSlot === 'B'
+                  ? backdrop === 'dark'
+                    ? 'opacity-45'
+                    : 'opacity-75'
+                  : 'opacity-0'
+              }`}
+            />
+          )}
+          {/* Harmonizing atmospheric scrim */}
+          <div
+            className={`absolute inset-0 transition-colors duration-500 ${
               backdrop === 'dark'
-                ? 'radial-gradient(circle at 50% 45%, rgba(200,157,102,0.06), transparent 65%)'
-                : 'radial-gradient(circle at 50% 45%, rgba(255,255,255,0.48), transparent 70%)',
-          }}
-        />
+                ? 'bg-[#120F0E]/60'
+                : 'bg-[#F5EFE6]/32'
+            }`}
+          />
+          <div
+            className="absolute inset-0"
+            style={{
+              background:
+                backdrop === 'dark'
+                  ? 'radial-gradient(circle at 50% 50%, transparent 35%, rgba(10,8,7,0.58) 100%)'
+                  : 'radial-gradient(circle at 50% 50%, transparent 45%, rgba(28,24,23,0.18) 100%)',
+            }}
+          />
+        </div>
 
-        {/* Zoom & Pan Transform Layer */}
+        {/* Zoom & Pan Transform Layer (driven directly by rAF at 60/120fps) */}
         <div
+          ref={zoomLayerRef}
           className="relative flex items-center justify-center will-change-transform"
-          style={{
-            transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
-            transition:
-              isDragging || pinchOrigin.current
-                ? 'none'
-                : 'transform 220ms cubic-bezier(0.16, 1, 0.3, 1)',
-          }}
         >
           {renderBookCanvas()}
         </div>
 
         {/* Desktop Left/Right Page Turn Arrows (when zoom = 1) */}
-        {!loadingPdf && totalPages > 1 && zoom <= 1.02 && chromeVisible && (
+        {!loadingPdf && totalPages > 1 && !isZoomed && chromeVisible && (
           <>
             <button
               type="button"
@@ -891,8 +1062,8 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
                   : 'opacity-85 hover:opacity-100 hover:scale-105 cursor-pointer'
               } ${
                 backdrop === 'dark'
-                  ? 'bg-[#241F1D]/85 border-white/15 text-[#F5EFE6]'
-                  : 'bg-[#FAF7F2]/90 border-stone-300/80 text-[#1C1817] shadow-sm'
+                  ? 'bg-[#241F1D]/80 border-white/15 text-[#F5EFE6]'
+                  : 'bg-[#FAF7F2]/85 border-stone-300/80 text-[#1C1817] shadow-md'
               }`}
             >
               <ChevronLeft className="w-5 h-5" />
@@ -912,8 +1083,8 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
                   : 'opacity-85 hover:opacity-100 hover:scale-105 cursor-pointer'
               } ${
                 backdrop === 'dark'
-                  ? 'bg-[#241F1D]/85 border-white/15 text-[#F5EFE6]'
-                  : 'bg-[#FAF7F2]/90 border-stone-300/80 text-[#1C1817] shadow-sm'
+                  ? 'bg-[#241F1D]/80 border-white/15 text-[#F5EFE6]'
+                  : 'bg-[#FAF7F2]/85 border-stone-300/80 text-[#1C1817] shadow-md'
               }`}
             >
               <ChevronRight className="w-5 h-5" />
@@ -922,16 +1093,18 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
         )}
 
         {/* Zoom hint while zoomed */}
-        {zoom > 1.05 && chromeVisible && (
+        {isZoomed && chromeVisible && (
           <div
-            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full text-xs border backdrop-blur-md pointer-events-auto ${
+            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs border backdrop-blur-md pointer-events-auto ${
               backdrop === 'dark'
-                ? 'bg-[#241F1D]/90 border-white/15 text-[#F5EFE6]'
-                : 'bg-[#FAF7F2]/95 border-stone-300 text-[#1C1817] shadow-sm'
+                ? 'bg-[#241F1D]/85 border-white/15 text-[#F5EFE6]'
+                : 'bg-[#FAF7F2]/90 border-stone-300 text-[#1C1817] shadow-sm'
             }`}
           >
             <Hand className="w-3.5 h-3.5 opacity-75" />
-            <span className="whitespace-nowrap">Kéo để xem chi tiết · {Math.round(zoom * 100)}%</span>
+            <span className="whitespace-nowrap tabular-nums">
+              Kéo để xem chi tiết · {displayZoom}%
+            </span>
             <button
               type="button"
               onClick={(e) => {
@@ -957,8 +1130,8 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
         <div
           className={`flex items-center justify-between gap-2 px-3 sm:px-6 h-12 border-t backdrop-blur-md ${
             backdrop === 'dark'
-              ? 'bg-[#1D1917]/95 border-white/10 text-[#F5EFE6]'
-              : 'bg-[#FAF7F2]/95 border-stone-200/90 text-[#1C1817]'
+              ? 'bg-[#1D1917]/88 border-white/10 text-[#F5EFE6]'
+              : 'bg-[#FAF7F2]/88 border-stone-200/80 text-[#1C1817]'
           }`}
         >
           <div className="flex items-center gap-1 sm:gap-2">
@@ -995,7 +1168,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
                 max={totalPages}
                 value={currentPage}
                 onChange={(e) => {
-                  resetZoom();
+                  resetZoom(true);
                   onPageChange(Number(e.target.value));
                 }}
                 aria-label="Chọn trang"
@@ -1007,8 +1180,8 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
           <div className="flex items-center gap-1 sm:gap-1.5">
             <button
               type="button"
-              onClick={() => applyZoom(zoom - 0.5)}
-              disabled={zoom <= MIN_ZOOM}
+              onClick={() => applyZoom(targetTransformRef.current.zoom / 1.35)}
+              disabled={displayZoom <= 101}
               aria-label="Thu nhỏ"
               title="Thu nhỏ (-)"
               className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-black/5 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed"
@@ -1018,17 +1191,17 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
 
             <button
               type="button"
-              onClick={resetZoom}
+              onClick={() => resetZoom()}
               title="Đặt lại tỷ lệ 100%"
               className="min-h-[36px] px-2 text-xs font-medium tabular-nums rounded-md hover:bg-black/5 cursor-pointer whitespace-nowrap"
             >
-              {Math.round(zoom * 100)}%
+              {displayZoom}%
             </button>
 
             <button
               type="button"
-              onClick={() => applyZoom(zoom + 0.5)}
-              disabled={zoom >= MAX_ZOOM}
+              onClick={() => applyZoom(targetTransformRef.current.zoom * 1.35)}
+              disabled={displayZoom >= 398}
               aria-label="Phóng to chi tiết"
               title="Phóng to (+)"
               className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-black/5 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed"
@@ -1036,10 +1209,10 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
               <ZoomIn className="w-4 h-4" />
             </button>
 
-            {zoom > 1.05 && (
+            {isZoomed && (
               <button
                 type="button"
-                onClick={resetZoom}
+                onClick={() => resetZoom()}
                 aria-label="Đặt lại phóng to"
                 className="hidden sm:flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg hover:bg-black/5 cursor-pointer"
               >

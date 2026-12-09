@@ -3,6 +3,7 @@ import {
   Check,
   FileUp,
   KeyRound,
+  Lock,
   LogOut,
   Plus,
   RefreshCw,
@@ -44,11 +45,23 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const [status, setStatus] = useState<AdminStatus | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
 
-  // Auth form
+  // Auth form (username + password)
+  const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
+
+  // Change password form
+  const [showChangePassword, setShowChangePassword] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [changingPassword, setChangingPassword] = useState(false);
+  const [passwordFeedback, setPasswordFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   // Active editing state
   const currentCatalog =
@@ -70,7 +83,6 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const [newCategory, setNewCategory] = useState('Thực đơn nhà hàng');
   const [newDescription, setNewDescription] = useState('');
   const [newSpreadMode, setNewSpreadMode] = useState<SpreadMode>('auto');
-  const [newSetActive, setNewSetActive] = useState(true);
   const [newFile, setNewFile] = useState<File | null>(null);
   const newFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -132,7 +144,17 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     e.preventDefault();
     setAuthError(null);
 
+    const cleanUser = username.trim();
+    if (!cleanUser) {
+      setAuthError('Vui lòng nhập tên đăng nhập.');
+      return;
+    }
+
     if (isNeedsClaim) {
+      if (!/^[a-zA-Z0-9_.-]{3,40}$/.test(cleanUser)) {
+        setAuthError('Tên đăng nhập cần từ 3–40 ký tự (chữ, số, ., _, -).');
+        return;
+      }
       if (password.length < 6) {
         setAuthError('Mật khẩu quản trị cần tối thiểu 6 ký tự.');
         return;
@@ -149,16 +171,27 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({password}),
+        body: JSON.stringify({username: cleanUser, password}),
       });
-      const data = (await res.json()) as {token?: string; error?: string};
+      const data = (await res.json()) as {
+        token?: string;
+        username?: string;
+        error?: string;
+      };
       if (!res.ok || !data.token) {
         setAuthError(data.error || 'Không thể đăng nhập quản trị.');
         return;
       }
       onAuthToken(data.token);
       setStatus((prev) =>
-        prev ? {...prev, claimed: true, authenticated: true} : prev,
+        prev
+          ? {
+              ...prev,
+              claimed: true,
+              authenticated: true,
+              username: data.username || cleanUser,
+            }
+          : prev,
       );
       setPassword('');
       setConfirmPassword('');
@@ -166,6 +199,61 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       setAuthError('Lỗi kết nối máy chủ. Vui lòng thử lại.');
     } finally {
       setAuthSubmitting(false);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken) return;
+    setPasswordFeedback(null);
+
+    if (newPassword.length < 6) {
+      setPasswordFeedback({
+        type: 'error',
+        text: 'Mật khẩu mới cần có ít nhất 6 ký tự.',
+      });
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setPasswordFeedback({
+        type: 'error',
+        text: 'Mật khẩu mới xác nhận chưa trùng khớp.',
+      });
+      return;
+    }
+
+    setChangingPassword(true);
+    try {
+      const res = await fetch('/api/admin/change-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({currentPassword, newPassword}),
+      });
+      const data = (await res.json()) as {message?: string; error?: string};
+      if (!res.ok) {
+        if (res.status === 401 && !data.error?.includes('hiện tại')) {
+          onAuthToken(null);
+        }
+        setPasswordFeedback({
+          type: 'error',
+          text: data.error || 'Không thể đổi mật khẩu.',
+        });
+        return;
+      }
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setPasswordFeedback({
+        type: 'success',
+        text: data.message || 'Đã đổi mật khẩu quản trị thành công.',
+      });
+    } catch {
+      setPasswordFeedback({type: 'error', text: 'Lỗi kết nối máy chủ.'});
+    } finally {
+      setChangingPassword(false);
     }
   };
 
@@ -184,7 +272,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     file: File,
     commitPayload: Record<string, unknown>,
   ): Promise<{ok: boolean; catalog?: CatalogMeta; error?: string; unauthorized?: boolean}> => {
-    const CHUNK_SIZE = 4 * 1024 * 1024; // 4MB chunks stay safely below Cloud Run 32MB request limit
+    const CHUNK_SIZE = 4 * 1024 * 1024;
     const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
 
     setUploadProgress(0);
@@ -233,7 +321,6 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
         body: chunkBlob,
       });
 
-      // Retry once on transient connection hiccup
       if (!chunkRes.ok && chunkRes.status >= 500) {
         chunkRes = await fetch(`/api/uploads/${uploadId}/chunk?index=${index}`, {
           method: 'POST',
@@ -307,9 +394,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
         }
         setReplaceFile(null);
         await onRefreshCatalogs(currentCatalog.id);
+        onSelectCatalog(currentCatalog.id);
         setFeedback({
           type: 'success',
-          text: 'Đã cập nhật tệp PDF và thông tin catalog thành công.',
+          text: 'Đã cập nhật file PDF mới và đặt làm catalog mặc định.',
         });
       } catch {
         setFeedback({type: 'error', text: 'Lỗi kết nối khi tải lên tệp PDF.'});
@@ -320,7 +408,6 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       return;
     }
 
-    // Update metadata only
     setBusyMessage('Đang lưu thay đổi…');
     try {
       const res = await fetch(`/api/catalogs/${currentCatalog.id}`, {
@@ -393,7 +480,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
         category: newCategory || 'Thực đơn',
         description: newDescription,
         spreadMode: newSpreadMode,
-        setActive: newSetActive,
+        setActive: true,
       });
 
       if (!result.ok || !result.catalog) {
@@ -411,7 +498,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       setShowCreateForm(false);
       await onRefreshCatalogs(result.catalog.id);
       onSelectCatalog(result.catalog.id);
-      setFeedback({type: 'success', text: 'Đã thêm catalog mới thành công.'});
+      setFeedback({
+        type: 'success',
+        text: 'Đã tải lên file PDF mới và đặt làm mặc định.',
+      });
     } catch {
       setFeedback({type: 'error', text: 'Lỗi kết nối khi tải lên tệp PDF.'});
     } finally {
@@ -461,13 +551,15 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       >
         {/* Header */}
         <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-stone-200">
-          <div>
+          <div className="min-w-0">
             <h2 className="font-editorial text-2xl font-semibold">Quản trị ấn phẩm</h2>
-            <p className="text-xs text-stone-500 mt-0.5">
-              Cập nhật file PDF catalog, thực đơn &amp; thiết lập hiển thị
+            <p className="text-xs text-stone-500 mt-0.5 truncate">
+              {isAuthenticated
+                ? `Tài khoản: ${status?.username || 'admin'} · Cập nhật file PDF & hiển thị`
+                : 'Đăng nhập để cập nhật tệp PDF catalog & thực đơn'}
             </p>
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 shrink-0">
             {isAuthenticated && (
               <button
                 type="button"
@@ -501,7 +593,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
               <span className="text-sm">Đang kiểm tra phiên quản trị…</span>
             </div>
           ) : !isAuthenticated ? (
-            <form onSubmit={handleAuthSubmit} className="space-y-5 max-w-sm mx-auto pt-4">
+            <form onSubmit={handleAuthSubmit} className="space-y-4 max-w-sm mx-auto pt-4">
               <div className="w-12 h-12 rounded-2xl bg-[#7B3D52]/10 text-[#7B3D52] flex items-center justify-center">
                 <KeyRound className="w-6 h-6" />
               </div>
@@ -509,13 +601,13 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
               <div>
                 <h3 className="font-editorial text-2xl font-semibold">
                   {isNeedsClaim
-                    ? 'Thiết lập mật khẩu quản trị lần đầu'
+                    ? 'Thiết lập tài khoản quản trị lần đầu'
                     : 'Đăng nhập quyền quản trị'}
                 </h3>
                 <p className="text-sm text-stone-600 mt-1.5 leading-relaxed">
                   {isNeedsClaim
-                    ? 'Tạo mật khẩu quản trị để bảo vệ quyền tải lên và thay thế tệp PDF catalog trên máy chủ.'
-                    : 'Nhập mật khẩu quản trị để cập nhật tệp PDF và quản lý các thực đơn đang chia sẻ.'}
+                    ? 'Tạo tên đăng nhập và mật khẩu quản trị để bảo vệ quyền tải lên và thay thế tệp PDF catalog.'
+                    : 'Nhập tên đăng nhập và mật khẩu quản trị để cập nhật tệp PDF catalog.'}
                 </p>
               </div>
 
@@ -527,15 +619,35 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
 
               <div>
                 <label
+                  htmlFor="admin-username"
+                  className="block text-xs font-medium text-stone-700 mb-1.5"
+                >
+                  Tên đăng nhập
+                </label>
+                <input
+                  id="admin-username"
+                  type="text"
+                  required
+                  autoComplete="username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="admin"
+                  className="w-full h-11 px-3.5 rounded-xl border border-stone-300 bg-white text-sm focus:outline-none focus:border-[#7B3D52]"
+                />
+              </div>
+
+              <div>
+                <label
                   htmlFor="admin-password"
                   className="block text-xs font-medium text-stone-700 mb-1.5"
                 >
-                  Mật khẩu quản trị
+                  Mật khẩu
                 </label>
                 <input
                   id="admin-password"
                   type="password"
                   required
+                  autoComplete={isNeedsClaim ? 'new-password' : 'current-password'}
                   minLength={isNeedsClaim ? 6 : 1}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -556,6 +668,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     id="admin-password-confirm"
                     type="password"
                     required
+                    autoComplete="new-password"
                     minLength={6}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
@@ -627,7 +740,6 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     </span>
                   </div>
 
-                  {/* PDF Drop / Picker */}
                   <div>
                     <input
                       ref={replaceInputRef}
@@ -655,7 +767,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                         </p>
                         <p className="text-xs text-stone-500 truncate mt-0.5">
                           {replaceFile
-                            ? `Dung lượng ${formatFileSize(replaceFile.size)} · Tối đa 200 MB`
+                            ? `Dung lượng ${formatFileSize(replaceFile.size)} · Tối đa 200 MB · Tự đặt mặc định`
                             : `File hiện tại: ${currentCatalog.originalFilename}`}
                         </p>
                       </div>
@@ -735,7 +847,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                   >
                     <Upload className="w-4 h-4" />
                     <span>
-                      {replaceFile ? 'Tải lên PDF mới & Lưu thay đổi' : 'Lưu thông tin catalog'}
+                      {replaceFile ? 'Tải lên PDF mới & Đặt làm mặc định' : 'Lưu thông tin catalog'}
                     </span>
                   </button>
                 </form>
@@ -763,7 +875,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     className="rounded-xl border border-stone-200 bg-white p-4 space-y-3"
                   >
                     <p className="text-sm font-semibold text-stone-900">
-                      Tạo menu / catalog mới
+                      Tạo menu / catalog mới (tự động đặt mặc định)
                     </p>
                     <input
                       ref={newFileInputRef}
@@ -822,22 +934,12 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                       </select>
                     </div>
 
-                    <label className="flex items-center gap-2 text-xs text-stone-700 cursor-pointer pt-1">
-                      <input
-                        type="checkbox"
-                        checked={newSetActive}
-                        onChange={(e) => setNewSetActive(e.target.checked)}
-                        className="accent-[#7B3D52]"
-                      />
-                      <span>Đặt làm ấn phẩm mặc định khi khách mở trang</span>
-                    </label>
-
                     <button
                       type="submit"
                       disabled={!newFile || Boolean(busyMessage)}
                       className="w-full h-10 rounded-lg bg-[#1C1817] hover:bg-stone-800 disabled:opacity-45 text-white text-xs font-medium cursor-pointer"
                     >
-                      Tạo &amp; tải lên PDF
+                      Tạo &amp; đặt làm mặc định
                     </button>
                   </form>
                 )}
@@ -899,6 +1001,105 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     );
                   })}
                 </div>
+              </div>
+
+              {/* Section 3: Change Admin Password */}
+              <div className="pt-6 border-t border-stone-200 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-editorial text-xl font-semibold">Bảo mật tài khoản</h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChangePassword((v) => !v);
+                      setPasswordFeedback(null);
+                    }}
+                    className="min-h-[38px] px-3 py-1.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>{showChangePassword ? 'Đóng' : 'Đổi mật khẩu'}</span>
+                  </button>
+                </div>
+
+                {showChangePassword && (
+                  status?.configuredViaEnv ? (
+                    <div className="rounded-xl border border-stone-200 bg-white p-4 text-xs text-stone-600 leading-relaxed">
+                      Mật khẩu quản trị hiện đang được cấu hình qua biến môi trường <strong>ADMIN_PASSCODE</strong> trong phần Secrets nên hãy thay đổi trực tiếp tại đó.
+                    </div>
+                  ) : (
+                    <form
+                      onSubmit={handleChangePassword}
+                      className="rounded-xl border border-stone-200 bg-white p-4 space-y-3"
+                    >
+                      {passwordFeedback && (
+                        <div
+                          className={`rounded-lg px-3 py-2 text-xs border ${
+                            passwordFeedback.type === 'success'
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              : 'bg-red-50 border-red-200 text-red-800'
+                          }`}
+                        >
+                          {passwordFeedback.text}
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="block text-xs font-medium text-stone-600 mb-1">
+                          Mật khẩu hiện tại
+                        </label>
+                        <input
+                          type="password"
+                          required
+                          autoComplete="current-password"
+                          value={currentPassword}
+                          onChange={(e) => setCurrentPassword(e.target.value)}
+                          placeholder="••••••••"
+                          className="w-full h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-xs font-medium text-stone-600 mb-1">
+                            Mật khẩu mới
+                          </label>
+                          <input
+                            type="password"
+                            required
+                            minLength={6}
+                            autoComplete="new-password"
+                            value={newPassword}
+                            onChange={(e) => setNewPassword(e.target.value)}
+                            placeholder="Tối thiểu 6 ký tự"
+                            className="w-full h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-stone-600 mb-1">
+                            Xác nhận mật khẩu mới
+                          </label>
+                          <input
+                            type="password"
+                            required
+                            minLength={6}
+                            autoComplete="new-password"
+                            value={confirmNewPassword}
+                            onChange={(e) => setConfirmNewPassword(e.target.value)}
+                            placeholder="Nhập lại mật khẩu mới"
+                            className="w-full h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
+                          />
+                        </div>
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={changingPassword}
+                        className="w-full h-10 rounded-lg bg-[#1C1817] hover:bg-stone-800 disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                      >
+                        {changingPassword ? 'Đang cập nhật…' : 'Xác nhận đổi mật khẩu'}
+                      </button>
+                    </form>
+                  )
+                )}
               </div>
             </div>
           )}

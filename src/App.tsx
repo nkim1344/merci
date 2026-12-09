@@ -5,13 +5,11 @@ import {
   Maximize2,
   Minimize2,
   Moon,
-  Share2,
   ShieldCheck,
   Sun,
 } from 'lucide-react';
 import {AdminDrawer} from './components/AdminDrawer';
 import {BookFlipViewer} from './components/BookFlipViewer';
-import {ShareModal} from './components/ShareModal';
 import {TableOfContentsDrawer} from './components/TableOfContentsDrawer';
 import {PdfCatalogRenderer} from './lib/pdfService';
 import type {
@@ -45,7 +43,6 @@ export default function App() {
 
   const [catalogs, setCatalogs] = useState<CatalogMeta[]>([]);
   const [activeCatalogId, setActiveCatalogId] = useState<string>('');
-  const [publicBaseUrl, setPublicBaseUrl] = useState<string>('');
   const [selectedCatalogId, setSelectedCatalogId] = useState<string>(
     initialParams.catalogParam || '',
   );
@@ -71,7 +68,6 @@ export default function App() {
 
   // Modals & Drawers
   const [tocOpen, setTocOpen] = useState(false);
-  const [shareOpen, setShareOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
   const [adminToken, setAdminToken] = useState<string | null>(null);
 
@@ -106,7 +102,6 @@ export default function App() {
       const data = (await res.json()) as CatalogListResponse;
       setCatalogs(data.catalogs);
       setActiveCatalogId(data.activeCatalogId);
-      setPublicBaseUrl(data.publicBaseUrl || '');
 
       setSelectedCatalogId((prev) => {
         const candidate = preferredId || prev || initialParams.catalogParam || data.activeCatalogId;
@@ -342,19 +337,9 @@ export default function App() {
             >
               Toàn màn hình
             </button>
-
-            {!isGuestMode && (
-              <button
-                type="button"
-                onClick={() => setAdminOpen(true)}
-                className="hover:opacity-100 hover:underline underline-offset-4 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Quản trị
-              </button>
-            )}
           </nav>
 
-          {/* Zone 3: Primary CTA (Desktop) + Compact Icon Triggers (Mobile <= 48px bar) */}
+          {/* Zone 3: Primary Admin CTA (hidden in guest mode) + Mobile compact triggers */}
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
             {/* Mobile compact buttons */}
             <button
@@ -384,20 +369,12 @@ export default function App() {
                 type="button"
                 onClick={() => setAdminOpen(true)}
                 aria-label="Quản trị PDF"
-                className="md:hidden min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg hover:bg-black/5 cursor-pointer"
+                className="min-h-[38px] md:min-h-[40px] px-3 md:px-4 py-1.5 md:py-2 rounded-lg bg-[#7B3D52] hover:bg-[#663043] text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
-                <ShieldCheck className="w-4 h-4" />
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Quản trị</span>
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={() => setShareOpen(true)}
-              className="min-h-[38px] md:min-h-[40px] px-3 md:px-4 py-1.5 md:py-2 rounded-lg bg-[#7B3D52] hover:bg-[#663043] text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Share2 className="w-3.5 h-3.5" />
-              <span>Chia sẻ</span>
-            </button>
           </div>
         </header>
       )}
@@ -529,15 +506,6 @@ export default function App() {
         getThumbUrl={getThumbUrl}
         requestThumbs={requestThumbs}
         catalogTitle={currentCatalog?.title || 'Catalog'}
-      />
-
-      <ShareModal
-        open={shareOpen}
-        onClose={() => setShareOpen(false)}
-        catalog={currentCatalog}
-        savedPublicBaseUrl={publicBaseUrl}
-        adminToken={adminToken}
-        onPublicBaseUrlSaved={setPublicBaseUrl}
       />
 
       {!isGuestMode && (

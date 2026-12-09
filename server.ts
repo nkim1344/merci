@@ -51,6 +51,7 @@ interface CatalogStore {
 }
 
 interface AdminCredentialFile {
+  username: string;
   salt: string;
   hash: string;
   claimedAt: string;
@@ -82,6 +83,10 @@ function getEnvPasscode(): string {
   return process.env.ADMIN_PASSCODE?.trim() || '';
 }
 
+function getEnvUsername(): string {
+  return process.env.ADMIN_USERNAME?.trim() || 'admin';
+}
+
 function readAdminCredential(): AdminCredentialFile | null {
   try {
     if (!fs.existsSync(ADMIN_FILE)) return null;
@@ -93,6 +98,9 @@ function readAdminCredential(): AdminCredentialFile | null {
       typeof parsed.claimedAt === 'string'
     ) {
       return {
+        username: typeof parsed.username === 'string' && parsed.username.trim()
+          ? parsed.username.trim()
+          : 'admin',
         salt: parsed.salt,
         hash: parsed.hash,
         claimedAt: parsed.claimedAt,
@@ -104,11 +112,12 @@ function readAdminCredential(): AdminCredentialFile | null {
   }
 }
 
-function saveAdminCredential(password: string): void {
+function saveAdminCredential(username: string, password: string): void {
   ensureDirectories();
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
   const payload: AdminCredentialFile = {
+    username: username.trim(),
     salt,
     hash,
     claimedAt: new Date().toISOString(),
@@ -121,28 +130,34 @@ function timingSafeEqualsHexOrUtf8(a: Buffer, b: Buffer): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-function verifyPassword(password: string): boolean {
+function verifyCredentials(username: string, password: string): boolean {
+  const cleanUser = username.trim().toLowerCase();
   const envPass = getEnvPasscode();
   if (envPass.length > 0) {
-    const a = crypto.createHash('sha256').update(password).digest();
-    const b = crypto.createHash('sha256').update(envPass).digest();
-    return timingSafeEqualsHexOrUtf8(a, b);
+    const uA = crypto.createHash('sha256').update(cleanUser).digest();
+    const uB = crypto.createHash('sha256').update(getEnvUsername().toLowerCase()).digest();
+    const pA = crypto.createHash('sha256').update(password).digest();
+    const pB = crypto.createHash('sha256').update(envPass).digest();
+    return timingSafeEqualsHexOrUtf8(uA, uB) && timingSafeEqualsHexOrUtf8(pA, pB);
   }
   const stored = readAdminCredential();
   if (!stored) return false;
   try {
+    const uA = crypto.createHash('sha256').update(cleanUser).digest();
+    const uB = crypto.createHash('sha256').update(stored.username.toLowerCase()).digest();
     const derived = crypto.scryptSync(password, stored.salt, 64);
     const expected = Buffer.from(stored.hash, 'hex');
-    return timingSafeEqualsHexOrUtf8(derived, expected);
+    return timingSafeEqualsHexOrUtf8(uA, uB) && timingSafeEqualsHexOrUtf8(derived, expected);
   } catch {
     return false;
   }
 }
 
-function signAdminToken(): string {
+function signAdminToken(username: string): string {
   const payload = Buffer.from(
     JSON.stringify({
       role: 'admin',
+      username,
       exp: Date.now() + TOKEN_TTL_MS,
       nonce: crypto.randomBytes(8).toString('hex'),
     }),
@@ -154,11 +169,11 @@ function signAdminToken(): string {
   return `${payload}.${sig}`;
 }
 
-function verifyAdminToken(token: string): boolean {
+function decodeAdminToken(token: string): {role: string; username: string; exp: number} | null {
   const parts = token.split('.');
-  if (parts.length !== 2) return false;
+  if (parts.length !== 2) return null;
   const [payload, sig] = parts;
-  if (!payload || !sig) return false;
+  if (!payload || !sig) return null;
 
   const expectedSig = crypto
     .createHmac('sha256', SESSION_SECRET)
@@ -167,20 +182,31 @@ function verifyAdminToken(token: string): boolean {
 
   const sigBuf = Buffer.from(sig, 'utf8');
   const expectedBuf = Buffer.from(expectedSig, 'utf8');
-  if (!timingSafeEqualsHexOrUtf8(sigBuf, expectedBuf)) return false;
+  if (!timingSafeEqualsHexOrUtf8(sigBuf, expectedBuf)) return null;
 
   try {
     const decoded = JSON.parse(
       Buffer.from(payload, 'base64url').toString('utf8'),
-    ) as {role?: string; exp?: number};
-    return (
+    ) as {role?: string; username?: string; exp?: number};
+    if (
       decoded.role === 'admin' &&
       typeof decoded.exp === 'number' &&
       decoded.exp > Date.now()
-    );
+    ) {
+      return {
+        role: decoded.role,
+        username: typeof decoded.username === 'string' ? decoded.username : 'admin',
+        exp: decoded.exp,
+      };
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function verifyAdminToken(token: string): boolean {
+  return decodeAdminToken(token) !== null;
 }
 
 function extractBearerToken(req: Request): string | null {
@@ -358,11 +384,16 @@ async function startServer() {
     const configuredViaEnv = getEnvPasscode().length > 0;
     const claimed = readAdminCredential() !== null;
     const token = extractBearerToken(req);
-    const authenticated = token ? verifyAdminToken(token) : false;
-    res.json({configuredViaEnv, claimed, authenticated});
+    const decoded = token ? decodeAdminToken(token) : null;
+    res.json({
+      configuredViaEnv,
+      claimed,
+      authenticated: decoded !== null,
+      username: decoded ? decoded.username : undefined,
+    });
   });
 
-  // First-run admin password claim (when env passcode is not set)
+  // First-run admin account claim (when env passcode is not set)
   app.post('/api/admin/claim', (req: Request, res: Response) => {
     if (getEnvPasscode().length > 0) {
       res.status(403).json({
@@ -376,31 +407,69 @@ async function startServer() {
       });
       return;
     }
+    const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
     const password = req.body?.password;
+    if (!/^[a-zA-Z0-9_.-]{3,40}$/.test(rawUsername)) {
+      res.status(400).json({
+        error: 'Tên đăng nhập cần từ 3–40 ký tự (chữ, số, ., _, -).',
+      });
+      return;
+    }
     if (typeof password !== 'string' || password.length < 6 || password.length > 128) {
       res.status(400).json({
         error: 'Mật khẩu quản trị cần có ít nhất 6 ký tự.',
       });
       return;
     }
-    saveAdminCredential(password);
-    const token = signAdminToken();
-    res.status(201).json({token});
+    saveAdminCredential(rawUsername, password);
+    const token = signAdminToken(rawUsername);
+    res.status(201).json({token, username: rawUsername});
   });
 
   // Admin login
   app.post('/api/admin/login', (req: Request, res: Response) => {
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
     const password = req.body?.password;
-    if (typeof password !== 'string' || password.length === 0) {
-      res.status(400).json({error: 'Vui lòng nhập mật khẩu quản trị.'});
+    if (!username || typeof password !== 'string' || password.length === 0) {
+      res.status(400).json({error: 'Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.'});
       return;
     }
-    if (!verifyPassword(password)) {
-      res.status(401).json({error: 'Mật khẩu quản trị chưa chính xác.'});
+    if (!verifyCredentials(username, password)) {
+      res.status(401).json({error: 'Tên đăng nhập hoặc mật khẩu chưa chính xác.'});
       return;
     }
-    const token = signAdminToken();
-    res.json({token});
+    const token = signAdminToken(username);
+    res.json({token, username});
+  });
+
+  // Admin change password
+  app.post('/api/admin/change-password', requireAdmin, (req: Request, res: Response) => {
+    if (getEnvPasscode().length > 0) {
+      res.status(400).json({
+        error: 'Mật khẩu đang được cấu hình từ biến môi trường ADMIN_PASSCODE nên không thể đổi tại đây.',
+      });
+      return;
+    }
+    const stored = readAdminCredential();
+    if (!stored) {
+      res.status(404).json({error: 'Chưa có tài khoản quản trị được thiết lập.'});
+      return;
+    }
+
+    const currentPassword = req.body?.currentPassword;
+    const newPassword = req.body?.newPassword;
+
+    if (typeof currentPassword !== 'string' || !verifyCredentials(stored.username, currentPassword)) {
+      res.status(401).json({error: 'Mật khẩu hiện tại chưa chính xác.'});
+      return;
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 6 || newPassword.length > 128) {
+      res.status(400).json({error: 'Mật khẩu mới cần có từ 6 đến 128 ký tự.'});
+      return;
+    }
+
+    saveAdminCredential(stored.username, newPassword);
+    res.json({ok: true, message: 'Đã đổi mật khẩu quản trị thành công.'});
   });
 
   // Public catalog list (read-only)
@@ -733,6 +802,7 @@ async function startServer() {
         };
 
         store.catalogs[idx] = updated;
+        store.activeCatalogId = updated.id;
         saveCatalogStore(store);
 
         res.json({
@@ -747,7 +817,7 @@ async function startServer() {
       const category = sanitizeText(req.body?.category, 80, 'Menu & Catalog');
       const description = sanitizeText(req.body?.description, 400, '');
       const spreadMode = normalizeSpreadMode(req.body?.spreadMode);
-      const makeActive = req.body?.setActive === true || req.body?.setActive === 'true';
+      const makeActive = req.body?.setActive !== false && req.body?.setActive !== 'false';
 
       const newCatalog: StoredCatalog = {
         id: slugifyId(title),

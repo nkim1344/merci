@@ -23,6 +23,7 @@ export interface AdminStatus {
   configuredViaEnv: boolean;
   claimed: boolean;
   authenticated: boolean;
+  username?: string;
 }
 
 export interface PdfPageInfo {
