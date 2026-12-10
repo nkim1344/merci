@@ -106,8 +106,12 @@ function extractPresentationId(rawInput: string): string | null {
   return null;
 }
 
+const FALLBACK_DEFAULT_SLIDES_URL =
+  'https://docs.google.com/presentation/d/1TeWwAsjEBgoTY99BK9rad299kojPqDoYyvewokjga-w/edit?usp=sharing';
+
 function buildInitialCatalogStore(): CatalogStore {
-  const envSlidesUrl = process.env.DEFAULT_SLIDES_URL?.trim() || '';
+  const envSlidesUrl =
+    process.env.DEFAULT_SLIDES_URL?.trim() || FALLBACK_DEFAULT_SLIDES_URL;
   const envPresentationId = envSlidesUrl ? extractPresentationId(envSlidesUrl) : null;
 
   const builtinCatalog: StoredCatalog = {
@@ -261,7 +265,29 @@ async function initPersistence(): Promise<void> {
   }
 
   if (!cachedStore) {
-    cachedStore = readDiskCatalogStore() ?? buildInitialCatalogStore();
+    const diskStore = readDiskCatalogStore();
+    const explicitEnvSlides = process.env.DEFAULT_SLIDES_URL?.trim();
+    const envPid = explicitEnvSlides ? extractPresentationId(explicitEnvSlides) : null;
+
+    if (diskStore && envPid && !pgPool && !process.env.DATA_DIR?.trim()) {
+      // Honor explicit DEFAULT_SLIDES_URL env var across stateless Render redeploys
+      const idx = diskStore.catalogs.findIndex((c) => c.id === diskStore.activeCatalogId);
+      const targetIdx = idx >= 0 ? idx : 0;
+      diskStore.catalogs[targetIdx] = {
+        ...diskStore.catalogs[targetIdx],
+        sourceType: 'slides-public',
+        googleSlidesUrl: explicitEnvSlides,
+        presentationId: envPid,
+        pdfSource: 'slides',
+        pdfFilename: `${envPid}.pdf`,
+        originalFilename: 'Google Slides',
+        updatedAt: new Date().toISOString(),
+      };
+      cachedStore = diskStore;
+    } else {
+      cachedStore = diskStore ?? buildInitialCatalogStore();
+    }
+
     fs.writeFileSync(CATALOGS_FILE, JSON.stringify(cachedStore, null, 2), 'utf8');
     if (pgPool) {
       await persistKvToPostgres('catalogs', cachedStore);
@@ -285,11 +311,11 @@ function readCatalogStore(): CatalogStore {
   return cachedStore;
 }
 
-function saveCatalogStore(store: CatalogStore): void {
+async function saveCatalogStore(store: CatalogStore): Promise<void> {
   ensureDirectories();
   cachedStore = store;
   fs.writeFileSync(CATALOGS_FILE, JSON.stringify(store, null, 2), 'utf8');
-  void persistKvToPostgres('catalogs', store);
+  await persistKvToPostgres('catalogs', store);
 }
 
 function getEnvPasscode(): string {
@@ -306,7 +332,7 @@ function readAdminCredential(): AdminCredentialFile | null {
   return cachedAdmin;
 }
 
-function saveAdminCredential(username: string, password: string): void {
+async function saveAdminCredential(username: string, password: string): Promise<void> {
   ensureDirectories();
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -318,7 +344,7 @@ function saveAdminCredential(username: string, password: string): void {
   };
   cachedAdmin = payload;
   fs.writeFileSync(ADMIN_FILE, JSON.stringify(payload, null, 2), 'utf8');
-  void persistKvToPostgres('admin', payload);
+  await persistKvToPostgres('admin', payload);
 }
 
 function timingSafeEqualsHexOrUtf8(a: Buffer, b: Buffer): boolean {
@@ -607,7 +633,7 @@ async function startServer() {
   });
 
   // First-run admin account claim
-  app.post('/api/admin/claim', (req: Request, res: Response) => {
+  app.post('/api/admin/claim', async (req: Request, res: Response) => {
     if (getEnvPasscode().length > 0) {
       res.status(403).json({
         error: 'Mật khẩu quản trị đã được cấu hình từ biến môi trường.',
@@ -634,7 +660,7 @@ async function startServer() {
       });
       return;
     }
-    saveAdminCredential(rawUsername, password);
+    await saveAdminCredential(rawUsername, password);
     const token = signAdminToken(rawUsername);
     res.status(201).json({token, username: rawUsername});
   });
@@ -656,7 +682,7 @@ async function startServer() {
   });
 
   // Admin change password
-  app.post('/api/admin/change-password', requireAdmin, (req: Request, res: Response) => {
+  app.post('/api/admin/change-password', requireAdmin, async (req: Request, res: Response) => {
     if (getEnvPasscode().length > 0) {
       res.status(400).json({
         error:
@@ -685,7 +711,7 @@ async function startServer() {
       return;
     }
 
-    saveAdminCredential(stored.username, newPassword);
+    await saveAdminCredential(stored.username, newPassword);
     res.json({ok: true, message: 'Đã đổi mật khẩu quản trị thành công.'});
   });
 
@@ -770,7 +796,7 @@ async function startServer() {
 
       store.catalogs[idx] = updated;
       store.activeCatalogId = updated.id;
-      saveCatalogStore(store);
+      await saveCatalogStore(store);
 
       res.json({
         activeCatalogId: store.activeCatalogId,
@@ -804,7 +830,7 @@ async function startServer() {
 
     store.catalogs.unshift(newCatalog);
     store.activeCatalogId = newCatalog.id;
-    saveCatalogStore(store);
+    await saveCatalogStore(store);
 
     res.status(201).json({
       activeCatalogId: store.activeCatalogId,
@@ -839,7 +865,7 @@ async function startServer() {
         updatedAt: new Date().toISOString(),
       };
       store.catalogs[idx] = updated;
-      saveCatalogStore(store);
+      await saveCatalogStore(store);
       res.json({
         activeCatalogId: store.activeCatalogId,
         catalog: sanitizePublicCatalog(updated),
@@ -1132,7 +1158,7 @@ async function startServer() {
     },
   );
 
-  app.post('/api/uploads/:uploadId/commit', requireAdmin, (req: Request, res: Response) => {
+  app.post('/api/uploads/:uploadId/commit', requireAdmin, async (req: Request, res: Response) => {
     const uploadId = String(req.params.uploadId || '');
     if (!/^[0-9a-f-]{36}$/i.test(uploadId)) {
       res.status(400).json({error: 'Mã phiên tải lên không hợp lệ.'});
@@ -1202,7 +1228,7 @@ async function startServer() {
         };
         store.catalogs[idx] = updated;
         store.activeCatalogId = updated.id;
-        saveCatalogStore(store);
+        await saveCatalogStore(store);
         res.json({
           activeCatalogId: store.activeCatalogId,
           catalog: sanitizePublicCatalog(updated),
@@ -1229,7 +1255,7 @@ async function startServer() {
       };
       store.catalogs.unshift(newCatalog);
       store.activeCatalogId = newCatalog.id;
-      saveCatalogStore(store);
+      await saveCatalogStore(store);
       res.status(201).json({
         activeCatalogId: store.activeCatalogId,
         catalog: sanitizePublicCatalog(newCatalog),
@@ -1242,7 +1268,7 @@ async function startServer() {
   });
 
   // Admin: Update metadata or active catalog selection
-  app.patch('/api/catalogs/:id', requireAdmin, (req: Request, res: Response) => {
+  app.patch('/api/catalogs/:id', requireAdmin, async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
     if (!/^[a-z0-9-]+$/.test(id)) {
       res.status(400).json({error: 'Mã catalog không hợp lệ.'});
@@ -1276,7 +1302,7 @@ async function startServer() {
     if (req.body?.setActive === true) {
       store.activeCatalogId = updated.id;
     }
-    saveCatalogStore(store);
+    await saveCatalogStore(store);
 
     res.json({
       activeCatalogId: store.activeCatalogId,
@@ -1285,7 +1311,7 @@ async function startServer() {
   });
 
   // Admin: Delete a catalog
-  app.delete('/api/catalogs/:id', requireAdmin, (req: Request, res: Response) => {
+  app.delete('/api/catalogs/:id', requireAdmin, async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
     if (!/^[a-z0-9-]+$/.test(id)) {
       res.status(400).json({error: 'Mã catalog không hợp lệ.'});
@@ -1311,7 +1337,7 @@ async function startServer() {
     if (store.activeCatalogId === id) {
       store.activeCatalogId = store.catalogs[0].id;
     }
-    saveCatalogStore(store);
+    await saveCatalogStore(store);
 
     res.json({
       activeCatalogId: store.activeCatalogId,

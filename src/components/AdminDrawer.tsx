@@ -3,6 +3,8 @@ import {AnimatePresence, motion, MotionConfig} from 'motion/react';
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  Copy,
   Database,
   ExternalLink,
   KeyRound,
@@ -107,6 +109,20 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     text: string;
   } | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+  const [showRenderGuide, setShowRenderGuide] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const handleCopyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 2000);
+    } catch {
+      setFeedback({type: 'error', text: 'Trình duyệt không hỗ trợ sao chép tự động.'});
+    }
+  };
 
   const fetchAdminStatus = useCallback(async () => {
     setLoadingStatus(true);
@@ -545,12 +561,23 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     });
   };
 
+  const activeSlidesLinkForEnv =
+    currentCatalog?.googleSlidesUrl?.trim() ||
+    slidesInput.trim() ||
+    'https://docs.google.com/presentation/d/1TeWwAsjEBgoTY99BK9rad299kojPqDoYyvewokjga-w/edit?usp=sharing';
+
+  const envBundleText = [
+    `DEFAULT_SLIDES_URL=${activeSlidesLinkForEnv}`,
+    `ADMIN_USERNAME=${adminStatus?.username || 'admin'}`,
+    'ADMIN_PASSCODE=MatKhauQuanTriCuaBan',
+  ].join('\n');
+
   const persistenceNotice =
     persistenceMode === 'postgres'
       ? 'Đã kết nối PostgreSQL — mọi thay đổi link Google Slides và tài khoản được bảo toàn tự động khi bạn deploy lại hoặc đồng bộ qua Render.'
       : persistenceMode === 'disk'
         ? 'Đang lưu trên ổ đĩa cố định (DATA_DIR) — dữ liệu giữ nguyên qua các lần redeploy.'
-        : 'Đang lưu cục bộ. Để không bị mất dữ liệu khi redeploy trên Render, hãy gắn thêm PostgreSQL miễn phí (biến DATABASE_URL) hoặc đặt biến DEFAULT_SLIDES_URL trong Environment của Render.';
+        : 'Đang lưu tạm cục bộ: Render Free sẽ xóa dữ liệu và tài khoản vừa tạo mỗi khi deploy lại.';
 
   return (
     <MotionConfig reducedMotion="user">
@@ -827,9 +854,125 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
               )}
 
               {/* Persistence Status Banner */}
-              <div className="rounded-xl border border-stone-200 bg-white/80 px-4 py-3 flex items-start gap-3 text-xs text-stone-600 leading-relaxed">
-                <Database className="w-4 h-4 text-[#7B3D52] shrink-0 mt-0.5" />
-                <span>{persistenceNotice}</span>
+              <div
+                className={`rounded-xl border px-4 py-3 text-xs leading-relaxed ${
+                  persistenceMode === 'local'
+                    ? 'border-amber-200 bg-amber-50/80 text-amber-950'
+                    : 'border-stone-200 bg-white/80 text-stone-600'
+                }`}
+              >
+                <div className="flex items-start gap-3">
+                  <Database
+                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                      persistenceMode === 'local' ? 'text-amber-700' : 'text-[#7B3D52]'
+                    }`}
+                  />
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <p>{persistenceNotice}</p>
+
+                    {persistenceMode === 'local' && (
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setShowRenderGuide((prev) => !prev)}
+                          className="inline-flex items-center gap-1 font-semibold text-[#7B3D52] hover:underline cursor-pointer"
+                        >
+                          <span>
+                            {showRenderGuide
+                              ? 'Ẩn hướng dẫn giữ dữ liệu trên Render'
+                              : 'Xem 2 cách giữ dữ liệu & tài khoản vĩnh viễn trên Render'}
+                          </span>
+                          <ChevronDown
+                            className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                              showRenderGuide ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </button>
+
+                        {showRenderGuide && (
+                          <div className="mt-3 space-y-3 rounded-lg border border-amber-200/80 bg-white p-3 text-[11px] text-stone-700">
+                            <div>
+                              <p className="font-semibold text-stone-900">
+                                Cách 1 (Khuyên dùng — Lưu mọi sửa đổi trực tiếp trên web)
+                              </p>
+                              <p className="mt-0.5 text-stone-600">
+                                Tạo PostgreSQL miễn phí trên Render hoặc Neon.tech, rồi dán chuỗi
+                                kết nối vào mục <strong>Render → Environment → DATABASE_URL</strong>.
+                              </p>
+                            </div>
+
+                            <div className="pt-2 border-t border-stone-100 space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="font-semibold text-stone-900">
+                                  Cách 2 (Không cần database — Ghim qua Environment)
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyText('bundle', envBundleText)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-stone-200 hover:bg-stone-50 text-[10px] font-medium text-stone-700 cursor-pointer shrink-0"
+                                >
+                                  {copiedKey === 'bundle' ? (
+                                    <>
+                                      <Check className="w-3 h-3 text-emerald-600" />
+                                      <span>Đã chép</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3 h-3" />
+                                      <span>Chép tất cả</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+
+                              <div className="space-y-1.5">
+                                {[
+                                  {
+                                    key: 'DEFAULT_SLIDES_URL',
+                                    value: activeSlidesLinkForEnv,
+                                  },
+                                  {
+                                    key: 'ADMIN_USERNAME',
+                                    value: adminStatus?.username || 'admin',
+                                  },
+                                  {
+                                    key: 'ADMIN_PASSCODE',
+                                    value: 'Nhập mật khẩu bạn muốn đặt tại đây',
+                                    copyValue: '',
+                                  },
+                                ].map((row) => (
+                                  <div
+                                    key={row.key}
+                                    className="flex items-center justify-between gap-2 rounded bg-stone-50 px-2.5 py-1.5 border border-stone-200/80"
+                                  >
+                                    <div className="min-w-0">
+                                      <span className="font-mono font-semibold text-stone-900">
+                                        {row.key}
+                                      </span>
+                                      <p className="font-mono text-[10px] text-stone-500 truncate">
+                                        {row.value}
+                                      </p>
+                                    </div>
+                                    {row.copyValue !== '' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleCopyText(row.key, row.value)}
+                                        aria-label={`Sao chép ${row.key}`}
+                                        className="px-2 py-1 rounded border border-stone-200 bg-white hover:bg-stone-100 text-[10px] font-medium text-stone-700 shrink-0 cursor-pointer"
+                                      >
+                                        {copiedKey === row.key ? 'Đã chép' : 'Chép'}
+                                      </button>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
 
               {/* Section 1: Google Slides Share Link Input for Current Catalog */}
