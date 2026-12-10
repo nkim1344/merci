@@ -522,7 +522,49 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({limit: '1mb'}));
 
+  const inflightSlidesFetch = new Map<string, Promise<{filePath: string; size: number}>>();
+  const SLIDES_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+  async function fetchAndStoreSlidesPdf(
+    presentationId: string,
+    cachePath: string,
+  ): Promise<{filePath: string; size: number}> {
+    const existingPromise = inflightSlidesFetch.get(presentationId);
+    if (existingPromise) return existingPromise;
+
+    const job = (async () => {
+      const exportUrl = `https://docs.google.com/presentation/d/${encodeURIComponent(presentationId)}/export/pdf`;
+      const upstream = await fetch(exportUrl, {
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; MerciCatalogViewer/1.0)',
+        },
+      });
+      if (!upstream.ok) {
+        throw new Error(`UPSTREAM_${upstream.status}`);
+      }
+      const arrayBuf = await upstream.arrayBuffer();
+      const buf = Buffer.from(arrayBuf);
+      if (!isValidPdfBuffer(buf)) {
+        throw new Error('NOT_PUBLIC_OR_INVALID_SLIDES');
+      }
+      if (buf.length > MAX_PDF_BYTES) {
+        throw new Error('SLIDES_TOO_LARGE');
+      }
+      await fs.promises.writeFile(cachePath, buf);
+      return {filePath: cachePath, size: buf.length};
+    })();
+
+    inflightSlidesFetch.set(presentationId, job);
+    try {
+      return await job;
+    } finally {
+      inflightSlidesFetch.delete(presentationId);
+    }
+  }
+
   // Fetch & cache Google Slides PDF export ("Anyone with the link can view")
+  // Uses stale-while-revalidate so visitors get instant 0ms response from cached disk PDF
   async function ensureGoogleSlidesPdfCached(
     presentationId: string,
     forceRefresh = false,
@@ -538,32 +580,16 @@ async function startServer() {
 
     if (!forceRefresh && fs.existsSync(cachePath)) {
       const stat = fs.statSync(cachePath);
-      const ageMs = Date.now() - stat.mtimeMs;
-      if (stat.size > 100 && ageMs < 30 * 60 * 1000) {
+      if (stat.size > 100) {
+        const ageMs = Date.now() - stat.mtimeMs;
+        if (ageMs >= SLIDES_CACHE_TTL_MS) {
+          void fetchAndStoreSlidesPdf(presentationId, cachePath).catch(() => {});
+        }
         return {filePath: cachePath, size: stat.size};
       }
     }
 
-    const exportUrl = `https://docs.google.com/presentation/d/${encodeURIComponent(presentationId)}/export/pdf`;
-    const upstream = await fetch(exportUrl, {
-      redirect: 'follow',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; MerciCatalogViewer/1.0)',
-      },
-    });
-    if (!upstream.ok) {
-      throw new Error(`UPSTREAM_${upstream.status}`);
-    }
-    const arrayBuf = await upstream.arrayBuffer();
-    const buf = Buffer.from(arrayBuf);
-    if (!isValidPdfBuffer(buf)) {
-      throw new Error('NOT_PUBLIC_OR_INVALID_SLIDES');
-    }
-    if (buf.length > MAX_PDF_BYTES) {
-      throw new Error('SLIDES_TOO_LARGE');
-    }
-    fs.writeFileSync(cachePath, buf);
-    return {filePath: cachePath, size: buf.length};
+    return fetchAndStoreSlidesPdf(presentationId, cachePath);
   }
 
   // Admin status
@@ -869,12 +895,11 @@ async function startServer() {
 
       const length = end - start + 1;
       const buffer = Buffer.allocUnsafe(length);
-      const fd = fs.openSync(filePath, 'r');
+      const fh = await fs.promises.open(filePath, 'r');
       try {
         let totalRead = 0;
         while (totalRead < length) {
-          const bytesRead = fs.readSync(
-            fd,
+          const {bytesRead} = await fh.read(
             buffer,
             totalRead,
             length - totalRead,
@@ -883,11 +908,15 @@ async function startServer() {
           if (bytesRead <= 0) break;
           totalRead += bytesRead;
         }
+        const hasVersion = typeof req.query.v === 'string' && req.query.v.length > 0;
         res.setHeader('Content-Type', 'application/octet-stream');
-        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader(
+          'Cache-Control',
+          hasVersion ? 'public, max-age=31536000, immutable' : 'no-cache',
+        );
         res.send(totalRead === length ? buffer : buffer.subarray(0, totalRead));
       } finally {
-        fs.closeSync(fd);
+        await fh.close();
       }
     } catch {
       res.status(404).json({error: 'Không thể tải dữ liệu Google Slides.'});
@@ -899,9 +928,13 @@ async function startServer() {
     const presentationId = String(req.params.presentationId || '');
     try {
       const {filePath} = await ensureGoogleSlidesPdfCached(presentationId, false);
+      const hasVersion = typeof req.query.v === 'string' && req.query.v.length > 0;
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader('Content-Disposition', 'inline; filename="slides-catalog.pdf"');
-      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader(
+        'Cache-Control',
+        hasVersion ? 'public, max-age=31536000, immutable' : 'no-cache',
+      );
       res.sendFile(filePath);
     } catch {
       res.status(404).json({error: 'Không thể tải Google Slides.'});
@@ -937,7 +970,7 @@ async function startServer() {
   });
 
   // Built-in / uploaded PDF chunk
-  app.get('/api/catalogs/:id/pdf-chunk', (req: Request, res: Response) => {
+  app.get('/api/catalogs/:id/pdf-chunk', async (req: Request, res: Response) => {
     const id = String(req.params.id || '');
     if (!/^[a-z0-9-]+$/.test(id)) {
       res.status(400).json({error: 'Mã catalog không hợp lệ.'});
@@ -974,12 +1007,11 @@ async function startServer() {
 
     const length = end - start + 1;
     const buffer = Buffer.allocUnsafe(length);
-    const fd = fs.openSync(filePath, 'r');
+    const fh = await fs.promises.open(filePath, 'r');
     try {
       let totalRead = 0;
       while (totalRead < length) {
-        const bytesRead = fs.readSync(
-          fd,
+        const {bytesRead} = await fh.read(
           buffer,
           totalRead,
           length - totalRead,
@@ -988,11 +1020,15 @@ async function startServer() {
         if (bytesRead <= 0) break;
         totalRead += bytesRead;
       }
+      const hasVersion = typeof req.query.v === 'string' && req.query.v.length > 0;
       res.setHeader('Content-Type', 'application/octet-stream');
-      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader(
+        'Cache-Control',
+        hasVersion ? 'public, max-age=31536000, immutable' : 'no-cache',
+      );
       res.send(totalRead === length ? buffer : buffer.subarray(0, totalRead));
     } finally {
-      fs.closeSync(fd);
+      await fh.close();
     }
   });
 
@@ -1016,9 +1052,13 @@ async function startServer() {
     }
 
     const downloadName = encodeURIComponent(catalog.originalFilename || `${catalog.id}.pdf`);
+    const hasVersion = typeof req.query.v === 'string' && req.query.v.length > 0;
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${downloadName}`);
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader(
+      'Cache-Control',
+      hasVersion ? 'public, max-age=31536000, immutable' : 'no-cache',
+    );
     res.sendFile(filePath);
   });
 
@@ -1322,6 +1362,12 @@ async function startServer() {
     console.log(
       `Catalog server listening on http://0.0.0.0:${PORT} (persistence=${persistenceMode})`,
     );
+    // Pre-warm active Google Slides PDF cache in the background so the first visitor loads instantly
+    const store = readCatalogStore();
+    const active = store.catalogs.find((c) => c.id === store.activeCatalogId) ?? store.catalogs[0];
+    if (active?.sourceType === 'slides-public' && active.presentationId) {
+      void ensureGoogleSlidesPdfCached(active.presentationId, false).catch(() => {});
+    }
   });
 }
 

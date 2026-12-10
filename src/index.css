@@ -24,34 +24,47 @@
   }
 }
 
-/* Luxury Editorial Wordmark Shimmer & Entrance */
+/* Prominent Luxury Editorial Wordmark Shimmer, Reveal & Traveling Light Beam */
 @keyframes wordmarkReveal {
   0% {
     opacity: 0;
-    transform: translate3d(0, 6px, 0);
-    letter-spacing: 0.04em;
+    transform: translate3d(0, 8px, 0) scale(0.96);
+    letter-spacing: 0.06em;
   }
   100% {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: translate3d(0, 0, 0) scale(1);
     letter-spacing: -0.015em;
   }
 }
 
 @keyframes editorialSheen {
-  0%,
-  55% {
-    background-position: 120% 50%;
+  0% {
+    background-position: 100% 50%;
   }
   100% {
-    background-position: -40% 50%;
+    background-position: -100% 50%;
+  }
+}
+
+@keyframes lightBeamSweep {
+  0% {
+    transform: translate3d(-110%, 0, 0) scaleX(0.75);
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(210%, 0, 0) scaleX(0.95);
+    opacity: 0.35;
   }
 }
 
 @keyframes headerSettle {
   0% {
     opacity: 0;
-    transform: translate3d(0, -8px, 0);
+    transform: translate3d(0, -10px, 0);
   }
   100% {
     opacity: 1;
@@ -60,48 +73,76 @@
 }
 
 .animate-header-settle {
-  animation: headerSettle 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: headerSettle 500ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .brand-wordmark {
   display: inline-block;
-  background-size: 240% 100%;
-  background-position: 120% 50%;
+  background-size: 220% 100%;
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
+  filter: drop-shadow(0 1px 1px rgba(123, 61, 82, 0.14));
   animation:
-    wordmarkReveal 680ms cubic-bezier(0.16, 1, 0.3, 1) both,
-    editorialSheen 6.5s cubic-bezier(0.4, 0, 0.2, 1) 1.2s infinite;
-  transition: transform 280ms cubic-bezier(0.16, 1, 0.3, 1);
+    wordmarkReveal 650ms cubic-bezier(0.16, 1, 0.3, 1) both,
+    editorialSheen 4s linear infinite;
+  transition: transform 280ms cubic-bezier(0.16, 1, 0.3, 1), filter 280ms ease;
 }
 
 .brand-wordmark-light {
   background-image: linear-gradient(
-    110deg,
-    #1c1817 0%,
-    #1c1817 38%,
-    #7b3d52 48%,
-    #b68567 52%,
-    #1c1817 62%,
-    #1c1817 100%
+    105deg,
+    #24141a 0%,
+    #7b3d52 24%,
+    #d49573 42%,
+    #a84b68 58%,
+    #24141a 76%,
+    #7b3d52 100%
   );
 }
 
 .brand-wordmark-dark {
   background-image: linear-gradient(
-    110deg,
+    105deg,
     #f5efe6 0%,
-    #f5efe6 38%,
-    #e5b39b 48%,
-    #ffffff 52%,
-    #f5efe6 62%,
-    #f5efe6 100%
+    #e9b29a 26%,
+    #ffffff 44%,
+    #df987d 60%,
+    #f5efe6 80%,
+    #e9b29a 100%
   );
 }
 
 .group\/brand:hover .brand-wordmark {
-  transform: translate3d(0, -1px, 0);
+  transform: translate3d(0, -1.5px, 0) scale(1.02);
+  filter: drop-shadow(0 3px 8px rgba(123, 61, 82, 0.25));
+}
+
+.brand-beam-track {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: rgba(123, 61, 82, 0.16);
+}
+
+.brand-beam-runner {
+  position: absolute;
+  inset-y: 0;
+  left: 0;
+  width: 48%;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, transparent 0%, #7b3d52 40%, #d89b79 68%, transparent 100%);
+  animation: lightBeamSweep 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.group\/brand:hover .brand-beam-runner {
+  width: 100%;
+  animation: none;
+  transform: translate3d(0, 0, 0);
+  opacity: 1;
+  transition: width 320ms cubic-bezier(0.16, 1, 0.3, 1), transform 320ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 /* Subtle metallic sheen sweep on primary CTA */
@@ -118,10 +159,10 @@
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(255, 255, 255, 0.24) 50%,
+    rgba(255, 255, 255, 0.28) 50%,
     transparent 100%
   );
-  transition: transform 600ms cubic-bezier(0.16, 1, 0.3, 1);
+  transition: transform 550ms cubic-bezier(0.16, 1, 0.3, 1);
   pointer-events: none;
 }
 
@@ -154,39 +195,45 @@
 @keyframes catalogStageEnter {
   0% {
     opacity: 0;
-    transform: translate3d(0, 14px, 0) scale(0.972);
+    transform: translate3d(0, 18px, 0) scale(0.96);
+    filter: blur(4px);
   }
   100% {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
+    filter: blur(0px);
   }
 }
 
 .animate-catalog-enter {
-  will-change: transform, opacity;
-  animation: catalogStageEnter 640ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity, filter;
+  animation: catalogStageEnter 580ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
-/* GPU-composited Depth-Scale Dissolve (Tan biến) transition for vertical swipe up/down */
+/* Striking Mist-Blur Dissolve (Tan biến) transition for vertical swipe up/down */
 @keyframes dissolveOutNext {
   0% {
     opacity: 1;
     transform: translate3d(0, var(--drag-y, 0px), 0) scale(1);
+    filter: blur(0px);
   }
   100% {
     opacity: 0;
-    transform: translate3d(0, -22px, 0) scale(0.968);
+    transform: translate3d(0, -44px, 0) scale(0.92);
+    filter: blur(7px);
   }
 }
 
 @keyframes dissolveInNext {
   0% {
     opacity: 0;
-    transform: translate3d(0, 22px, 0) scale(1.022);
+    transform: translate3d(0, 44px, 0) scale(1.048);
+    filter: blur(7px);
   }
   100% {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
+    filter: blur(0px);
   }
 }
 
@@ -194,47 +241,52 @@
   0% {
     opacity: 1;
     transform: translate3d(0, var(--drag-y, 0px), 0) scale(1);
+    filter: blur(0px);
   }
   100% {
     opacity: 0;
-    transform: translate3d(0, 22px, 0) scale(0.968);
+    transform: translate3d(0, 44px, 0) scale(0.92);
+    filter: blur(7px);
   }
 }
 
 @keyframes dissolveInPrev {
   0% {
     opacity: 0;
-    transform: translate3d(0, -22px, 0) scale(1.022);
+    transform: translate3d(0, -44px, 0) scale(1.048);
+    filter: blur(7px);
   }
   100% {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
+    filter: blur(0px);
   }
 }
 
 .animate-dissolve-out-next {
-  will-change: transform, opacity;
+  will-change: transform, opacity, filter;
   animation: dissolveOutNext 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .animate-dissolve-in-next {
-  will-change: transform, opacity;
+  will-change: transform, opacity, filter;
   animation: dissolveInNext 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .animate-dissolve-out-prev {
-  will-change: transform, opacity;
+  will-change: transform, opacity, filter;
   animation: dissolveOutPrev 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .animate-dissolve-in-prev {
-  will-change: transform, opacity;
+  will-change: transform, opacity, filter;
   animation: dissolveInPrev 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .animate-header-settle,
   .brand-wordmark,
+  .brand-beam-runner,
   .animate-catalog-enter,
   .animate-dissolve-out-next,
   .animate-dissolve-in-next,
@@ -245,6 +297,7 @@
   .brand-wordmark {
     color: inherit;
     background: none;
+    filter: none;
   }
   .cta-sheen::after {
     display: none;

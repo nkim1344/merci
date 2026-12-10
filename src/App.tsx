@@ -37,6 +37,17 @@ function readUrlParams(): {catalogParam: string | null; isGuestMode: boolean} {
   };
 }
 
+// Kick off catalog list fetch immediately on script load before React mounts
+let initialCatalogsPromise: Promise<CatalogListResponse> | null =
+  typeof window !== 'undefined'
+    ? fetch('/api/catalogs', {cache: 'no-store'}).then((res) => {
+        if (!res.ok) {
+          throw new Error('Không thể tải danh sách catalog từ máy chủ.');
+        }
+        return res.json() as Promise<CatalogListResponse>;
+      })
+    : null;
+
 export default function App() {
   const initialParams = useMemo(() => readUrlParams(), []);
   const isGuestMode = initialParams.isGuestMode;
@@ -99,11 +110,18 @@ export default function App() {
       setLoadingCatalogs(true);
       setCatalogError(null);
       try {
-        const res = await fetch('/api/catalogs', {cache: 'no-store'});
-        if (!res.ok) {
-          throw new Error('Không thể tải danh sách catalog từ máy chủ.');
+        let data: CatalogListResponse;
+        if (initialCatalogsPromise) {
+          const pending = initialCatalogsPromise;
+          initialCatalogsPromise = null;
+          data = await pending;
+        } else {
+          const res = await fetch('/api/catalogs', {cache: 'no-store'});
+          if (!res.ok) {
+            throw new Error('Không thể tải danh sách catalog từ máy chủ.');
+          }
+          data = (await res.json()) as CatalogListResponse;
         }
-        const data = (await res.json()) as CatalogListResponse;
         setCatalogs(data.catalogs);
         setActiveCatalogId(data.activeCatalogId);
         if (data.persistenceMode) {
@@ -180,12 +198,25 @@ export default function App() {
         setPages(loadedPages);
         setLoadingPdf(false);
 
-        const firstBatch = loadedPages.slice(0, 3).map((p) => p.pageNumber);
-        await Promise.allSettled(
-          firstBatch.map((num) => rendererRef.current?.renderPage(num, 'standard')),
-        );
-        if (!cancelled) {
-          setRenderTick((t) => t + 1);
+        if (loadedPages.length > 0) {
+          // Priority 1: paint Page 1 immediately without waiting on subsequent pages
+          await rendererRef.current?.renderPage(1, 'standard', 1);
+          if (!cancelled) {
+            setRenderTick((t) => t + 1);
+          }
+
+          // Background warm-up for Pages 2-3 and initial thumbnails
+          const nextPages = loadedPages.slice(1, 3).map((p) => p.pageNumber);
+          nextPages.forEach((num) => {
+            void rendererRef.current?.renderPage(num, 'standard', 12).then(() => {
+              if (!cancelled) setRenderTick((t) => t + 1);
+            });
+          });
+          loadedPages.slice(0, 4).forEach((p) => {
+            void rendererRef.current?.renderPage(p.pageNumber, 'thumb', 35).then(() => {
+              if (!cancelled) setRenderTick((t) => t + 1);
+            });
+          });
         }
       })
       .catch((err) => {
@@ -233,14 +264,15 @@ export default function App() {
     const renderer = rendererRef.current;
     if (!renderer || pageNumbers.length === 0) return;
 
-    pageNumbers.forEach((pageNum) => {
+    pageNumbers.forEach((pageNum, idx) => {
+      const priority = idx === 0 ? 2 : 12 + idx;
       if (!renderer.getCachedUrl(pageNum, 'standard')) {
-        void renderer.renderPage(pageNum, 'standard').then(() => {
+        void renderer.renderPage(pageNum, 'standard', priority).then(() => {
           setRenderTick((t) => t + 1);
         });
       }
       if (wantHiRes && !renderer.getCachedUrl(pageNum, 'hiRes')) {
-        void renderer.renderPage(pageNum, 'hiRes').then(() => {
+        void renderer.renderPage(pageNum, 'hiRes', idx === 0 ? 1 : 8 + idx).then(() => {
           setRenderTick((t) => t + 1);
         });
       }
@@ -336,7 +368,7 @@ export default function App() {
               e.preventDefault();
               setCurrentPage(1);
             }}
-            className="group/brand relative inline-flex flex-col justify-center whitespace-nowrap shrink-0 max-w-[200px] sm:max-w-xs active:scale-[0.98] transition-transform duration-200"
+            className="group/brand relative inline-flex flex-col justify-center gap-0.5 whitespace-nowrap shrink-0 max-w-[210px] sm:max-w-xs active:scale-[0.98] transition-transform duration-200"
           >
             <span
               key={currentCatalog?.title || 'default'}
@@ -346,10 +378,9 @@ export default function App() {
             >
               {currentCatalog?.title || "Merci's Catalog"}
             </span>
-            <span
-              aria-hidden="true"
-              className="h-[1.5px] w-full origin-left scale-x-0 group-hover/brand:scale-x-100 transition-transform duration-500 ease-[cubic-bezier(0.16,1,0.3,1)] bg-gradient-to-r from-[#7B3D52] via-[#B68567] to-transparent"
-            />
+            <span aria-hidden="true" className="brand-beam-track">
+              <span className="brand-beam-runner" />
+            </span>
           </a>
 
           <nav

@@ -304,7 +304,7 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
       if (prevS?.left) toLoad.add(prevS.left);
       if (prevS?.right) toLoad.add(prevS.right);
     } else {
-      for (let offset = -2; offset <= 2; offset++) {
+      for (const offset of [0, 1, -1, 2, -2]) {
         const p = currentPage + offset;
         if (p >= 1 && p <= totalPages) toLoad.add(p);
       }

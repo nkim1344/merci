@@ -41,7 +41,7 @@ function canvasToBlobWithFallback(
               else reject(new Error('Không thể tạo ảnh trang PDF'));
             },
             'image/jpeg',
-            0.9,
+            0.86,
           );
           return;
         }
@@ -56,12 +56,13 @@ function canvasToBlobWithFallback(
 export type RenderTier = 'thumb' | 'standard' | 'hiRes';
 
 const TIER_WIDTH: Record<RenderTier, number> = {
-  thumb: 320,
-  standard: 1600,
-  hiRes: 3200,
+  thumb: 260,
+  standard: 1400,
+  hiRes: 2880,
 };
 
-const DIRECT_PDF_LIMIT_BYTES = 12 * 1024 * 1024;
+// Above 8 MB, stream only the exact byte ranges needed for Page 1 first (huge speedup on 28MB+ Google Slides)
+const DIRECT_PDF_LIMIT_BYTES = 8 * 1024 * 1024;
 const MAX_RANGE_FETCH_BYTES = 4 * 1024 * 1024;
 
 class ChunkedPdfRangeTransport extends pdfjsLib.PDFDataRangeTransport {
@@ -98,7 +99,7 @@ class ChunkedPdfRangeTransport extends pdfjsLib.PDFDataRangeTransport {
         const sliceEndInclusive = sliceStart + sliceLen - 1;
 
         const url = `${this.basePrefix}/pdf-chunk?start=${sliceStart}&end=${sliceEndInclusive}&v=${encodeURIComponent(this.version)}`;
-        const res = await fetch(url, {cache: 'no-cache'});
+        const res = await fetch(url, {cache: 'force-cache'});
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
         }
@@ -124,6 +125,11 @@ class ChunkedPdfRangeTransport extends pdfjsLib.PDFDataRangeTransport {
   }
 }
 
+interface QueuedRenderTask {
+  priority: number;
+  run: () => Promise<void>;
+}
+
 export class PdfCatalogRenderer {
   private loadingTask: PDFDocumentLoadingTask | null = null;
   private doc: PDFDocumentProxy | null = null;
@@ -131,6 +137,43 @@ export class PdfCatalogRenderer {
   private inFlight = new Map<string, Promise<string>>();
   private pageInfos: PdfPageInfo[] = [];
   private destroyed = false;
+
+  // Priority concurrency queue so active page renders immediately before background thumbnails
+  private activeRenderCount = 0;
+  private readonly maxConcurrentRenders = 2;
+  private renderQueue: QueuedRenderTask[] = [];
+
+  private enqueueRender<T>(priority: number, taskFn: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const run = async () => {
+        try {
+          resolve(await taskFn());
+        } catch (err) {
+          reject(err);
+        } finally {
+          this.activeRenderCount = Math.max(0, this.activeRenderCount - 1);
+          this.pumpRenderQueue();
+        }
+      };
+
+      this.renderQueue.push({priority, run});
+      this.renderQueue.sort((a, b) => a.priority - b.priority);
+      this.pumpRenderQueue();
+    });
+  }
+
+  private pumpRenderQueue(): void {
+    while (
+      !this.destroyed &&
+      this.activeRenderCount < this.maxConcurrentRenders &&
+      this.renderQueue.length > 0
+    ) {
+      const next = this.renderQueue.shift();
+      if (!next) break;
+      this.activeRenderCount++;
+      void next.run();
+    }
+  }
 
   async load(
     sourceId: string,
@@ -163,7 +206,7 @@ export class PdfCatalogRenderer {
       const transport = new ChunkedPdfRangeTransport(meta.size, basePrefix, updatedAt);
       loadingTask = pdfjsLib.getDocument({
         range: transport,
-        rangeChunkSize: 2 * 1024 * 1024,
+        rangeChunkSize: 512 * 1024,
         disableStream: true,
         disableAutoFetch: true,
       });
@@ -183,15 +226,19 @@ export class PdfCatalogRenderer {
     }
 
     this.doc = doc;
+
+    // Fast-path: Inspect ONLY page 1 immediately instead of sequentially blocking across all N pages
+    const firstPage = await doc.getPage(1);
+    const firstViewport = firstPage.getViewport({scale: 1});
+    const firstAspect = firstViewport.width / Math.max(1, firstViewport.height);
+
     const infos: PdfPageInfo[] = [];
     for (let i = 1; i <= doc.numPages; i++) {
-      const page = await doc.getPage(i);
-      const viewport = page.getViewport({scale: 1});
       infos.push({
         pageNumber: i,
-        width: viewport.width,
-        height: viewport.height,
-        aspectRatio: viewport.width / Math.max(1, viewport.height),
+        width: firstViewport.width,
+        height: firstViewport.height,
+        aspectRatio: firstAspect,
       });
     }
     this.pageInfos = infos;
@@ -206,7 +253,11 @@ export class PdfCatalogRenderer {
     return this.cache.get(`${pageNumber}:${tier}`);
   }
 
-  async renderPage(pageNumber: number, tier: RenderTier): Promise<string> {
+  async renderPage(
+    pageNumber: number,
+    tier: RenderTier,
+    priorityOverride?: number,
+  ): Promise<string> {
     if (this.destroyed || !this.doc) {
       throw new Error('PDF document not loaded');
     }
@@ -221,15 +272,30 @@ export class PdfCatalogRenderer {
     const pending = this.inFlight.get(key);
     if (pending) return pending;
 
-    const promise = (async () => {
+    const defaultPriority = tier === 'standard' ? 10 : tier === 'hiRes' ? 5 : 40;
+    const priority = priorityOverride ?? defaultPriority;
+
+    const promise = this.enqueueRender(priority, async () => {
       if (!this.doc || this.destroyed) {
         throw new Error('PDF document destroyed');
       }
       const page = await this.doc.getPage(pageNumber);
       const baseViewport = page.getViewport({scale: 1});
+
+      // Lazily refine page dimensions if a specific slide/page differs from page 1
+      const info = this.pageInfos[pageNumber - 1];
+      if (info) {
+        info.width = baseViewport.width;
+        info.height = baseViewport.height;
+        info.aspectRatio = baseViewport.width / Math.max(1, baseViewport.height);
+      }
+
       const targetWidth = TIER_WIDTH[tier];
-      const maxScale = tier === 'hiRes' ? 4.2 : tier === 'standard' ? 2.6 : 1.0;
-      const scale = Math.min(maxScale, Math.max(0.35, targetWidth / Math.max(1, baseViewport.width)));
+      const maxScale = tier === 'hiRes' ? 3.8 : tier === 'standard' ? 2.4 : 0.9;
+      const scale = Math.min(
+        maxScale,
+        Math.max(0.32, targetWidth / Math.max(1, baseViewport.width)),
+      );
       const viewport = page.getViewport({scale});
 
       const canvas = document.createElement('canvas');
@@ -252,7 +318,7 @@ export class PdfCatalogRenderer {
       const blob = await canvasToBlobWithFallback(
         canvas,
         useWebp ? 'image/webp' : 'image/jpeg',
-        tier === 'thumb' ? 0.82 : useWebp ? 0.94 : 0.9,
+        tier === 'thumb' ? 0.78 : useWebp ? 0.88 : 0.86,
       );
 
       canvas.width = 0;
@@ -265,7 +331,7 @@ export class PdfCatalogRenderer {
       const objectUrl = URL.createObjectURL(blob);
       this.cache.set(key, objectUrl);
       return objectUrl;
-    })();
+    });
 
     this.inFlight.set(key, promise);
     try {
@@ -277,6 +343,8 @@ export class PdfCatalogRenderer {
 
   destroy(): void {
     this.destroyed = true;
+    this.renderQueue = [];
+    this.activeRenderCount = 0;
     for (const url of this.cache.values()) {
       URL.revokeObjectURL(url);
     }
