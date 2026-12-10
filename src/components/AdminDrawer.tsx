@@ -1,14 +1,17 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useState} from 'react';
 import {
+  AlertTriangle,
   Check,
-  FileUp,
+  Database,
+  ExternalLink,
   KeyRound,
-  Lock,
+  Link2,
   LogOut,
   Plus,
+  Presentation,
   RefreshCw,
+  ShieldCheck,
   Trash2,
-  Upload,
   X,
 } from 'lucide-react';
 import type {AdminStatus, CatalogMeta, SpreadMode} from '../types';
@@ -17,82 +20,118 @@ interface AdminDrawerProps {
   open: boolean;
   onClose: () => void;
   adminToken: string | null;
-  onAuthToken: (token: string | null) => void;
+  onAuthSuccess: (token: string) => void;
+  onLogout: () => void;
   catalogs: CatalogMeta[];
   activeCatalogId: string;
   selectedCatalogId: string;
+  persistenceMode?: 'postgres' | 'disk' | 'local';
   onSelectCatalog: (id: string) => void;
   onRefreshCatalogs: (preferredId?: string) => Promise<void>;
 }
 
-function formatFileSize(bytes: number): string {
-  if (!bytes || bytes <= 0) return '—';
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+interface PendingConfirm {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  onConfirm: () => Promise<void>;
+}
+
+function extractPresentationId(rawInput: string): string | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+  const match = trimmed.match(/docs\.google\.com\/presentation\/d\/([a-zA-Z0-9_-]{10,})/i);
+  if (match && match[1] !== 'e') {
+    return match[1];
+  }
+  if (/^[a-zA-Z0-9_-]{20,160}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
 }
 
 export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   open,
   onClose,
   adminToken,
-  onAuthToken,
+  onAuthSuccess,
+  onLogout,
   catalogs,
   activeCatalogId,
   selectedCatalogId,
+  persistenceMode = 'local',
   onSelectCatalog,
   onRefreshCatalogs,
 }) => {
-  const [status, setStatus] = useState<AdminStatus | null>(null);
+  const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
 
-  // Auth form (username + password)
+  // Auth form state
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
-  // Change password form
+  // Change password state
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [changingPassword, setChangingPassword] = useState(false);
-  const [passwordFeedback, setPasswordFeedback] = useState<{
-    type: 'success' | 'error';
-    text: string;
-  } | null>(null);
 
-  // Active editing state
   const currentCatalog =
     catalogs.find((c) => c.id === selectedCatalogId) ?? catalogs[0] ?? null;
 
+  // Edit / Sync current catalog form
+  const [slidesInput, setSlidesInput] = useState('');
   const [editTitle, setEditTitle] = useState('');
   const [editVenue, setEditVenue] = useState('');
   const [editCategory, setEditCategory] = useState('');
   const [editDescription, setEditDescription] = useState('');
   const [editSpreadMode, setEditSpreadMode] = useState<SpreadMode>('auto');
 
-  const [replaceFile, setReplaceFile] = useState<File | null>(null);
-  const replaceInputRef = useRef<HTMLInputElement | null>(null);
-
-  // Create new catalog form
+  // Create new catalog from Google Slides
   const [showCreateForm, setShowCreateForm] = useState(false);
+  const [newSlidesInput, setNewSlidesInput] = useState('');
   const [newTitle, setNewTitle] = useState('');
-  const [newVenue, setNewVenue] = useState('');
-  const [newCategory, setNewCategory] = useState('Thực đơn nhà hàng');
+  const [newVenue, setNewVenue] = useState('Merci Wedding & Event Decor');
+  const [newCategory, setNewCategory] = useState('Catalog Dịch Vụ');
   const [newDescription, setNewDescription] = useState('');
   const [newSpreadMode, setNewSpreadMode] = useState<SpreadMode>('auto');
-  const [newFile, setNewFile] = useState<File | null>(null);
-  const newFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
-  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
-  const [feedback, setFeedback] = useState<{type: 'success' | 'error'; text: string} | null>(
-    null,
-  );
+  const [feedback, setFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
 
-  // Sync metadata form fields when selected catalog changes
+  const fetchAdminStatus = useCallback(async () => {
+    setLoadingStatus(true);
+    try {
+      const headers: HeadersInit = {};
+      if (adminToken) {
+        headers.Authorization = `Bearer ${adminToken}`;
+      }
+      const res = await fetch('/api/admin/status', {headers, cache: 'no-store'});
+      const data = (await res.json()) as AdminStatus;
+      setAdminStatus(data);
+      if (adminToken && !data.authenticated) {
+        onLogout();
+      }
+    } catch {
+      setAdminStatus(null);
+    } finally {
+      setLoadingStatus(false);
+    }
+  }, [adminToken, onLogout]);
+
+  useEffect(() => {
+    if (!open) return;
+    void fetchAdminStatus();
+  }, [open, fetchAdminStatus]);
+
   useEffect(() => {
     if (!currentCatalog) return;
     setEditTitle(currentCatalog.title);
@@ -100,45 +139,15 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     setEditCategory(currentCatalog.category);
     setEditDescription(currentCatalog.description);
     setEditSpreadMode(currentCatalog.spreadMode);
-    setReplaceFile(null);
+    setSlidesInput(currentCatalog.googleSlidesUrl || '');
   }, [currentCatalog]);
-
-  // Check admin configuration status when drawer opens
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    setLoadingStatus(true);
-    setAuthError(null);
-    fetch('/api/admin/status', {
-      headers: adminToken ? {Authorization: `Bearer ${adminToken}`} : undefined,
-    })
-      .then((res) => res.json())
-      .then((data: AdminStatus) => {
-        if (cancelled) return;
-        setStatus(data);
-        if (adminToken && !data.authenticated) {
-          onAuthToken(null);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setStatus({configuredViaEnv: false, claimed: false, authenticated: false});
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingStatus(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [open, adminToken, onAuthToken]);
 
   if (!open) return null;
 
-  const isNeedsClaim =
-    status !== null && !status.configuredViaEnv && !status.claimed;
-  const isAuthenticated = Boolean(adminToken && status?.authenticated);
+  const isAuthenticated = Boolean(adminToken && adminStatus?.authenticated);
+  const isFirstRunSetup = Boolean(
+    adminStatus && !adminStatus.configuredViaEnv && !adminStatus.claimed,
+  );
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -150,53 +159,42 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       return;
     }
 
-    if (isNeedsClaim) {
-      if (!/^[a-zA-Z0-9_.-]{3,40}$/.test(cleanUser)) {
-        setAuthError('Tên đăng nhập cần từ 3–40 ký tự (chữ, số, ., _, -).');
-        return;
-      }
+    if (isFirstRunSetup) {
       if (password.length < 6) {
-        setAuthError('Mật khẩu quản trị cần tối thiểu 6 ký tự.');
+        setAuthError('Mật khẩu quản trị cần ít nhất 6 ký tự.');
         return;
       }
       if (password !== confirmPassword) {
         setAuthError('Mật khẩu xác nhận chưa trùng khớp.');
         return;
       }
+    } else if (!password) {
+      setAuthError('Vui lòng nhập mật khẩu quản trị.');
+      return;
     }
 
     setAuthSubmitting(true);
     try {
-      const endpoint = isNeedsClaim ? '/api/admin/claim' : '/api/admin/login';
+      const endpoint = isFirstRunSetup ? '/api/admin/claim' : '/api/admin/login';
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({username: cleanUser, password}),
       });
-      const data = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         token?: string;
-        username?: string;
         error?: string;
       };
-      if (!res.ok || !data.token) {
-        setAuthError(data.error || 'Không thể đăng nhập quản trị.');
+      if (!res.ok || !json.token) {
+        setAuthError(json.error || 'Đăng nhập chưa thành công.');
         return;
       }
-      onAuthToken(data.token);
-      setStatus((prev) =>
-        prev
-          ? {
-              ...prev,
-              claimed: true,
-              authenticated: true,
-              username: data.username || cleanUser,
-            }
-          : prev,
-      );
       setPassword('');
       setConfirmPassword('');
+      onAuthSuccess(json.token);
+      setFeedback(null);
     } catch {
-      setAuthError('Lỗi kết nối máy chủ. Vui lòng thử lại.');
+      setAuthError('Không thể kết nối máy chủ.');
     } finally {
       setAuthSubmitting(false);
     }
@@ -205,20 +203,14 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adminToken) return;
-    setPasswordFeedback(null);
+    setFeedback(null);
 
     if (newPassword.length < 6) {
-      setPasswordFeedback({
-        type: 'error',
-        text: 'Mật khẩu mới cần có ít nhất 6 ký tự.',
-      });
+      setFeedback({type: 'error', text: 'Mật khẩu mới cần có ít nhất 6 ký tự.'});
       return;
     }
     if (newPassword !== confirmNewPassword) {
-      setPasswordFeedback({
-        type: 'error',
-        text: 'Mật khẩu mới xác nhận chưa trùng khớp.',
-      });
+      setFeedback({type: 'error', text: 'Mật khẩu mới xác nhận chưa trùng khớp.'});
       return;
     }
 
@@ -232,184 +224,93 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
         },
         body: JSON.stringify({currentPassword, newPassword}),
       });
-      const data = (await res.json()) as {message?: string; error?: string};
+      const json = (await res.json().catch(() => ({}))) as {
+        message?: string;
+        error?: string;
+      };
       if (!res.ok) {
-        if (res.status === 401 && !data.error?.includes('hiện tại')) {
-          onAuthToken(null);
+        if (res.status === 401) {
+          setFeedback({
+            type: 'error',
+            text: json.error || 'Mật khẩu hiện tại chưa chính xác.',
+          });
+        } else {
+          setFeedback({
+            type: 'error',
+            text: json.error || 'Không thể đổi mật khẩu.',
+          });
         }
-        setPasswordFeedback({
-          type: 'error',
-          text: data.error || 'Không thể đổi mật khẩu.',
-        });
         return;
       }
       setCurrentPassword('');
       setNewPassword('');
       setConfirmNewPassword('');
-      setPasswordFeedback({
+      setShowChangePassword(false);
+      setFeedback({
         type: 'success',
-        text: data.message || 'Đã đổi mật khẩu quản trị thành công.',
+        text: json.message || 'Đã đổi mật khẩu quản trị thành công.',
       });
     } catch {
-      setPasswordFeedback({type: 'error', text: 'Lỗi kết nối máy chủ.'});
+      setFeedback({type: 'error', text: 'Lỗi kết nối khi đổi mật khẩu.'});
     } finally {
       setChangingPassword(false);
     }
   };
 
-  const parseErrorResponse = async (res: Response, fallback: string): Promise<string> => {
-    try {
-      const text = await res.text();
-      if (!text) return `${fallback} (HTTP ${res.status})`;
-      const parsed = JSON.parse(text) as {error?: string};
-      return parsed.error || `${fallback} (HTTP ${res.status})`;
-    } catch {
-      return `${fallback} (HTTP ${res.status})`;
-    }
-  };
-
-  const uploadPdfChunked = async (
-    file: File,
-    commitPayload: Record<string, unknown>,
-  ): Promise<{ok: boolean; catalog?: CatalogMeta; error?: string; unauthorized?: boolean}> => {
-    const CHUNK_SIZE = 4 * 1024 * 1024;
-    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
-
-    setUploadProgress(0);
-    setBusyMessage(`Đang khởi tạo tải lên ${file.name} (${formatFileSize(file.size)})…`);
-
-    const initRes = await fetch('/api/uploads/init', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminToken}`,
-      },
-      body: JSON.stringify({
-        filename: file.name,
-        totalSize: file.size,
-        totalChunks,
-      }),
-    });
-
-    if (!initRes.ok) {
-      return {
-        ok: false,
-        unauthorized: initRes.status === 401,
-        error: await parseErrorResponse(initRes, 'Không thể bắt đầu tải lên PDF'),
-      };
-    }
-
-    const {uploadId} = (await initRes.json()) as {uploadId: string};
-
-    for (let index = 0; index < totalChunks; index++) {
-      const start = index * CHUNK_SIZE;
-      const end = Math.min(file.size, start + CHUNK_SIZE);
-      const chunkBlob = file.slice(start, end);
-
-      const pct = Math.round(((index + 0.2) / totalChunks) * 92);
-      setUploadProgress(pct);
-      setBusyMessage(
-        `Đang tải lên (${formatFileSize(end)} / ${formatFileSize(file.size)})…`,
-      );
-
-      let chunkRes = await fetch(`/api/uploads/${uploadId}/chunk?index=${index}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          Authorization: `Bearer ${adminToken}`,
-        },
-        body: chunkBlob,
-      });
-
-      if (!chunkRes.ok && chunkRes.status >= 500) {
-        chunkRes = await fetch(`/api/uploads/${uploadId}/chunk?index=${index}`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            Authorization: `Bearer ${adminToken}`,
-          },
-          body: chunkBlob,
-        });
-      }
-
-      if (!chunkRes.ok) {
-        return {
-          ok: false,
-          unauthorized: chunkRes.status === 401,
-          error: await parseErrorResponse(chunkRes, 'Tải lên phần dữ liệu PDF thất bại'),
-        };
-      }
-
-      setUploadProgress(Math.round(((index + 1) / totalChunks) * 95));
-    }
-
-    setUploadProgress(98);
-    setBusyMessage('Đang hoàn tất lưu tệp PDF trên máy chủ…');
-
-    const commitRes = await fetch(`/api/uploads/${uploadId}/commit`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminToken}`,
-      },
-      body: JSON.stringify(commitPayload),
-    });
-
-    if (!commitRes.ok) {
-      return {
-        ok: false,
-        unauthorized: commitRes.status === 401,
-        error: await parseErrorResponse(commitRes, 'Không thể hoàn tất cập nhật PDF'),
-      };
-    }
-
-    const data = (await commitRes.json()) as {catalog?: CatalogMeta};
-    setUploadProgress(100);
-    return {ok: true, catalog: data.catalog};
-  };
-
-  const handleReplacePdfAndSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeUpdateCurrentCatalog = async (replaceSlides: boolean) => {
     if (!currentCatalog || !adminToken) return;
     setFeedback(null);
 
-    if (replaceFile) {
-      try {
-        const result = await uploadPdfChunked(replaceFile, {
-          mode: 'replace',
-          catalogId: currentCatalog.id,
-          title: editTitle,
-          venue: editVenue,
-          category: editCategory,
-          description: editDescription,
-          spreadMode: editSpreadMode,
-        });
-        if (!result.ok) {
-          if (result.unauthorized) onAuthToken(null);
-          setFeedback({
-            type: 'error',
-            text: result.error || 'Cập nhật tệp PDF thất bại.',
-          });
-          return;
-        }
-        setReplaceFile(null);
-        await onRefreshCatalogs(currentCatalog.id);
-        onSelectCatalog(currentCatalog.id);
-        setFeedback({
-          type: 'success',
-          text: 'Đã cập nhật file PDF mới và đặt làm catalog mặc định.',
-        });
-      } catch {
-        setFeedback({type: 'error', text: 'Lỗi kết nối khi tải lên tệp PDF.'});
-      } finally {
-        setBusyMessage(null);
-        setUploadProgress(null);
-      }
+    const trimmedInput = slidesInput.trim();
+    const extractedId = trimmedInput ? extractPresentationId(trimmedInput) : null;
+    if (trimmedInput && !extractedId) {
+      setFeedback({
+        type: 'error',
+        text: 'Link Google Slides không hợp lệ. Vui lòng dán link dạng https://docs.google.com/presentation/d/.../edit',
+      });
       return;
     }
 
-    setBusyMessage('Đang lưu thay đổi…');
     try {
+      if (replaceSlides && trimmedInput && extractedId) {
+        setBusyMessage('Đang tải trang trình chiếu từ link Google Slides…');
+        const res = await fetch('/api/catalogs/slides', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({
+            mode: 'replace',
+            catalogId: currentCatalog.id,
+            googleSlidesUrl: trimmedInput,
+            title: editTitle,
+            venue: editVenue,
+            category: editCategory,
+            description: editDescription,
+            spreadMode: editSpreadMode,
+          }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          activeCatalogId?: string;
+          catalog?: CatalogMeta;
+          error?: string;
+        };
+        if (!res.ok || !json.catalog) {
+          if (res.status === 401) onLogout();
+          throw new Error(json.error || 'Không thể đồng bộ Google Slides.');
+        }
+
+        await onRefreshCatalogs(json.catalog.id);
+        onSelectCatalog(json.catalog.id);
+        setFeedback({
+          type: 'success',
+          text: 'Đã cập nhật link Google Slides và đặt làm catalog mặc định!',
+        });
+        return;
+      }
+
+      setBusyMessage('Đang lưu thông tin catalog…');
       const res = await fetch(`/api/catalogs/${currentCatalog.id}`, {
         method: 'PATCH',
         headers: {
@@ -422,18 +323,152 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
           category: editCategory,
           description: editDescription,
           spreadMode: editSpreadMode,
+          setActive: true,
         }),
       });
-      const data = (await res.json()) as {error?: string};
+      const json = (await res.json().catch(() => ({}))) as {
+        catalog?: CatalogMeta;
+        error?: string;
+      };
       if (!res.ok) {
-        if (res.status === 401) onAuthToken(null);
-        setFeedback({type: 'error', text: data.error || 'Không thể lưu thông tin.'});
-        return;
+        if (res.status === 401) onLogout();
+        throw new Error(json.error || 'Không thể lưu thay đổi.');
       }
       await onRefreshCatalogs(currentCatalog.id);
       setFeedback({type: 'success', text: 'Đã lưu thông tin catalog.'});
-    } catch {
-      setFeedback({type: 'error', text: 'Lỗi kết nối máy chủ.'});
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Lỗi khi cập nhật catalog.',
+      });
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handleSaveCurrentSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentCatalog) return;
+    const trimmedInput = slidesInput.trim();
+    const extractedId = trimmedInput ? extractPresentationId(trimmedInput) : null;
+    if (trimmedInput && !extractedId) {
+      setFeedback({
+        type: 'error',
+        text: 'Link Google Slides không hợp lệ. Vui lòng dán link dạng https://docs.google.com/presentation/d/.../edit',
+      });
+      return;
+    }
+
+    const willReplaceLink =
+      Boolean(extractedId) &&
+      (extractedId !== currentCatalog.presentationId ||
+        currentCatalog.sourceType !== 'slides-public');
+
+    if (willReplaceLink) {
+      setPendingConfirm({
+        title: 'Xác nhận cập nhật từ Google Slides',
+        description: `Catalog "${editTitle || currentCatalog.title}" sẽ hiển thị nội dung từ đường dẫn Google Slides mới và tự động đặt làm mặc định.`,
+        confirmLabel: 'Xác nhận cập nhật',
+        onConfirm: () => executeUpdateCurrentCatalog(true),
+      });
+      return;
+    }
+
+    void executeUpdateCurrentCatalog(false);
+  };
+
+  const handleSyncExistingSlides = async () => {
+    if (!currentCatalog || !adminToken || !currentCatalog.presentationId) return;
+    setFeedback(null);
+    setBusyMessage('Đang tải lại trang mới nhất từ Google Slides…');
+    try {
+      const res = await fetch(`/api/catalogs/${currentCatalog.id}/sync-slides`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+        },
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        catalog?: CatalogMeta;
+        error?: string;
+      };
+      if (!res.ok) {
+        if (res.status === 401) onLogout();
+        throw new Error(json.error || 'Không thể đồng bộ lại Google Slides.');
+      }
+      await onRefreshCatalogs(currentCatalog.id);
+      setFeedback({
+        type: 'success',
+        text: 'Đã đồng bộ bản trình chiếu mới nhất từ Google Slides!',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Lỗi đồng bộ Google Slides.',
+      });
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handleCreateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken) return;
+    setFeedback(null);
+
+    const trimmedInput = newSlidesInput.trim();
+    const presentationId = extractPresentationId(trimmedInput);
+    if (!presentationId) {
+      setFeedback({
+        type: 'error',
+        text: 'Link Google Slides không hợp lệ. Ví dụ: https://docs.google.com/presentation/d/1ABC.../edit',
+      });
+      return;
+    }
+
+    setBusyMessage('Đang kiểm tra và nhập dữ liệu từ Google Slides…');
+    try {
+      const res = await fetch('/api/catalogs/slides', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          mode: 'create',
+          googleSlidesUrl: trimmedInput,
+          title: newTitle.trim() || 'Catalog Google Slides',
+          venue: newVenue.trim() || 'Merci Wedding & Event Decor',
+          category: newCategory.trim() || 'Catalog Dịch Vụ',
+          description: newDescription.trim(),
+          spreadMode: newSpreadMode,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        catalog?: CatalogMeta;
+        error?: string;
+      };
+      if (!res.ok || !json.catalog) {
+        if (res.status === 401) onLogout();
+        throw new Error(json.error || 'Không thể tạo catalog từ Google Slides.');
+      }
+
+      setNewSlidesInput('');
+      setNewTitle('');
+      setNewDescription('');
+      setShowCreateForm(false);
+
+      await onRefreshCatalogs(json.catalog.id);
+      onSelectCatalog(json.catalog.id);
+      setFeedback({
+        type: 'success',
+        text: 'Đã thêm Google Slides mới và đặt làm catalog mặc định!',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Không thể tạo catalog mới.',
+      });
     } finally {
       setBusyMessage(null);
     }
@@ -441,7 +476,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
 
   const handleSetActive = async (id: string) => {
     if (!adminToken) return;
-    setBusyMessage('Đang đặt làm ấn phẩm mặc định…');
+    setBusyMessage('Đang đặt làm catalog mặc định…');
     setFeedback(null);
     try {
       const res = await fetch(`/api/catalogs/${id}`, {
@@ -452,91 +487,71 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
         },
         body: JSON.stringify({setActive: true}),
       });
+      const json = (await res.json().catch(() => ({}))) as {error?: string};
       if (!res.ok) {
-        if (res.status === 401) onAuthToken(null);
-        setFeedback({type: 'error', text: 'Không thể cập nhật ấn phẩm mặc định.'});
-        return;
+        if (res.status === 401) onLogout();
+        throw new Error(json.error || 'Không thể đặt làm mặc định.');
       }
       await onRefreshCatalogs(id);
       onSelectCatalog(id);
-      setFeedback({type: 'success', text: 'Đã chuyển ấn phẩm mặc định cho khách xem.'});
-    } catch {
-      setFeedback({type: 'error', text: 'Lỗi kết nối máy chủ.'});
-    } finally {
-      setBusyMessage(null);
-    }
-  };
-
-  const handleCreateCatalog = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!adminToken || !newFile) return;
-    setFeedback(null);
-
-    try {
-      const result = await uploadPdfChunked(newFile, {
-        mode: 'create',
-        title: newTitle || 'Catalog Mới',
-        venue: newVenue || 'Khách sạn & Nhà hàng',
-        category: newCategory || 'Thực đơn',
-        description: newDescription,
-        spreadMode: newSpreadMode,
-        setActive: true,
-      });
-
-      if (!result.ok || !result.catalog) {
-        if (result.unauthorized) onAuthToken(null);
-        setFeedback({
-          type: 'error',
-          text: result.error || 'Không thể tạo catalog mới.',
-        });
-        return;
-      }
-      setNewTitle('');
-      setNewVenue('');
-      setNewDescription('');
-      setNewFile(null);
-      setShowCreateForm(false);
-      await onRefreshCatalogs(result.catalog.id);
-      onSelectCatalog(result.catalog.id);
+      setFeedback({type: 'success', text: 'Đã chuyển catalog mặc định.'});
+    } catch (err) {
       setFeedback({
-        type: 'success',
-        text: 'Đã tải lên file PDF mới và đặt làm mặc định.',
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Lỗi cập nhật mặc định.',
       });
-    } catch {
-      setFeedback({type: 'error', text: 'Lỗi kết nối khi tải lên tệp PDF.'});
     } finally {
       setBusyMessage(null);
-      setUploadProgress(null);
     }
   };
 
-  const handleDeleteCatalog = async (id: string) => {
-    if (!adminToken || catalogs.length <= 1) return;
-    setBusyMessage('Đang xóa catalog…');
-    setFeedback(null);
-    try {
-      const res = await fetch(`/api/catalogs/${id}`, {
-        method: 'DELETE',
-        headers: {Authorization: `Bearer ${adminToken}`},
-      });
-      const data = (await res.json()) as {
-        activeCatalogId?: string;
-        error?: string;
-      };
-      if (!res.ok) {
-        if (res.status === 401) onAuthToken(null);
-        setFeedback({type: 'error', text: data.error || 'Không thể xóa catalog.'});
-        return;
-      }
-      await onRefreshCatalogs(data.activeCatalogId);
-      if (data.activeCatalogId) onSelectCatalog(data.activeCatalogId);
-      setFeedback({type: 'success', text: 'Đã xóa catalog.'});
-    } catch {
-      setFeedback({type: 'error', text: 'Lỗi kết nối máy chủ.'});
-    } finally {
-      setBusyMessage(null);
-    }
+  const handleConfirmDelete = (item: CatalogMeta) => {
+    if (!adminToken) return;
+    setPendingConfirm({
+      title: `Xóa catalog "${item.title}"?`,
+      description: 'Thao tác này sẽ xóa catalog khỏi danh sách lưu trữ trên máy chủ.',
+      confirmLabel: 'Xóa vĩnh viễn',
+      onConfirm: async () => {
+        setBusyMessage('Đang xóa catalog…');
+        setFeedback(null);
+        try {
+          const res = await fetch(`/api/catalogs/${item.id}`, {
+            method: 'DELETE',
+            headers: {
+              Authorization: `Bearer ${adminToken}`,
+            },
+          });
+          const json = (await res.json().catch(() => ({}))) as {
+            activeCatalogId?: string;
+            error?: string;
+          };
+          if (!res.ok) {
+            if (res.status === 401) onLogout();
+            throw new Error(json.error || 'Không thể xóa catalog.');
+          }
+          await onRefreshCatalogs(json.activeCatalogId);
+          if (json.activeCatalogId) {
+            onSelectCatalog(json.activeCatalogId);
+          }
+          setFeedback({type: 'success', text: 'Đã xóa catalog.'});
+        } catch (err) {
+          setFeedback({
+            type: 'error',
+            text: err instanceof Error ? err.message : 'Lỗi xóa catalog.',
+          });
+        } finally {
+          setBusyMessage(null);
+        }
+      },
+    });
   };
+
+  const persistenceNotice =
+    persistenceMode === 'postgres'
+      ? 'Đã kết nối PostgreSQL — mọi thay đổi link Google Slides và tài khoản được bảo toàn tự động khi bạn deploy lại hoặc đồng bộ qua Render.'
+      : persistenceMode === 'disk'
+        ? 'Đang lưu trên ổ đĩa cố định (DATA_DIR) — dữ liệu giữ nguyên qua các lần redeploy.'
+        : 'Đang lưu cục bộ. Để không bị mất dữ liệu khi redeploy trên Render, hãy gắn thêm PostgreSQL miễn phí (biến DATABASE_URL) hoặc đặt biến DEFAULT_SLIDES_URL trong Environment của Render.';
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end">
@@ -546,29 +561,45 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
         aria-hidden="true"
       />
       <aside
-        aria-label="Quản trị Catalog PDF"
+        aria-label="Quản trị catalog"
         className="relative z-10 w-full max-w-lg bg-[#FAF7F2] text-[#1C1817] h-full flex flex-col border-l border-stone-200 shadow-2xl"
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-stone-200">
+        <div className="flex items-center justify-between gap-3 px-6 py-4 border-b border-stone-200">
           <div className="min-w-0">
             <h2 className="font-editorial text-2xl font-semibold">Quản trị ấn phẩm</h2>
             <p className="text-xs text-stone-500 mt-0.5 truncate">
               {isAuthenticated
-                ? `Tài khoản: ${status?.username || 'admin'} · Cập nhật file PDF & hiển thị`
-                : 'Đăng nhập để cập nhật tệp PDF catalog & thực đơn'}
+                ? `Tài khoản: ${adminStatus?.username || 'admin'} · Dán link Google Slides`
+                : 'Đăng nhập để cập nhật link Google Trang trình chiếu'}
             </p>
           </div>
           <div className="flex items-center gap-1 shrink-0">
+            {isAuthenticated && !adminStatus?.configuredViaEnv && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowChangePassword((v) => !v);
+                  setFeedback(null);
+                }}
+                title="Đổi mật khẩu quản trị"
+                className="min-h-[40px] px-2.5 flex items-center gap-1.5 rounded-lg text-xs font-medium text-stone-700 hover:bg-stone-200/60 cursor-pointer"
+              >
+                <KeyRound className="w-4 h-4 text-[#7B3D52]" />
+                <span className="hidden sm:inline">Đổi mật khẩu</span>
+              </button>
+            )}
             {isAuthenticated && (
               <button
                 type="button"
                 onClick={() => {
-                  onAuthToken(null);
-                  setStatus((prev) => (prev ? {...prev, authenticated: false} : prev));
+                  onLogout();
+                  setShowChangePassword(false);
+                  setFeedback(null);
+                  setPendingConfirm(null);
                 }}
-                title="Đăng xuất quản trị"
-                className="min-h-[44px] px-3 flex items-center gap-1.5 rounded-lg text-xs font-medium text-stone-600 hover:bg-stone-200/60 cursor-pointer"
+                title="Đăng xuất"
+                className="min-h-[40px] px-2.5 flex items-center gap-1.5 rounded-lg text-xs font-medium text-stone-600 hover:bg-stone-200/60 cursor-pointer"
               >
                 <LogOut className="w-4 h-4" />
                 <span className="hidden sm:inline">Đăng xuất</span>
@@ -587,27 +618,27 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 custom-scrollbar">
-          {loadingStatus ? (
+          {loadingStatus && !adminStatus ? (
             <div className="py-12 flex flex-col items-center gap-3 text-stone-500">
               <div className="w-7 h-7 rounded-full border-2 border-stone-300 border-t-[#7B3D52] animate-spin" />
-              <span className="text-sm">Đang kiểm tra phiên quản trị…</span>
+              <p className="text-xs">Đang kiểm tra trạng thái quản trị…</p>
             </div>
           ) : !isAuthenticated ? (
             <form onSubmit={handleAuthSubmit} className="space-y-4 max-w-sm mx-auto pt-4">
               <div className="w-12 h-12 rounded-2xl bg-[#7B3D52]/10 text-[#7B3D52] flex items-center justify-center">
-                <KeyRound className="w-6 h-6" />
+                <ShieldCheck className="w-6 h-6" />
               </div>
 
               <div>
                 <h3 className="font-editorial text-2xl font-semibold">
-                  {isNeedsClaim
-                    ? 'Thiết lập tài khoản quản trị lần đầu'
-                    : 'Đăng nhập quyền quản trị'}
+                  {isFirstRunSetup
+                    ? 'Thiết lập tài khoản quản trị'
+                    : 'Đăng nhập quản trị'}
                 </h3>
-                <p className="text-sm text-stone-600 mt-1.5 leading-relaxed">
-                  {isNeedsClaim
-                    ? 'Tạo tên đăng nhập và mật khẩu quản trị để bảo vệ quyền tải lên và thay thế tệp PDF catalog.'
-                    : 'Nhập tên đăng nhập và mật khẩu quản trị để cập nhật tệp PDF catalog.'}
+                <p className="text-sm text-stone-600 mt-1 leading-relaxed">
+                  {isFirstRunSetup
+                    ? 'Tạo tên đăng nhập và mật khẩu quản trị cho lần sử dụng đầu tiên.'
+                    : 'Nhập tên đăng nhập và mật khẩu để dán link Google Slides và thay đổi nội dung catalog.'}
                 </p>
               </div>
 
@@ -618,14 +649,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
               )}
 
               <div>
-                <label
-                  htmlFor="admin-username"
-                  className="block text-xs font-medium text-stone-700 mb-1.5"
-                >
+                <label className="block text-xs font-medium text-stone-700 mb-1">
                   Tên đăng nhập
                 </label>
                 <input
-                  id="admin-username"
                   type="text"
                   required
                   autoComplete="username"
@@ -637,42 +664,32 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
               </div>
 
               <div>
-                <label
-                  htmlFor="admin-password"
-                  className="block text-xs font-medium text-stone-700 mb-1.5"
-                >
+                <label className="block text-xs font-medium text-stone-700 mb-1">
                   Mật khẩu
                 </label>
                 <input
-                  id="admin-password"
                   type="password"
                   required
-                  autoComplete={isNeedsClaim ? 'new-password' : 'current-password'}
-                  minLength={isNeedsClaim ? 6 : 1}
+                  autoComplete={isFirstRunSetup ? 'new-password' : 'current-password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
+                  placeholder="Nhập mật khẩu…"
                   className="w-full h-11 px-3.5 rounded-xl border border-stone-300 bg-white text-sm focus:outline-none focus:border-[#7B3D52]"
                 />
               </div>
 
-              {isNeedsClaim && (
+              {isFirstRunSetup && (
                 <div>
-                  <label
-                    htmlFor="admin-password-confirm"
-                    className="block text-xs font-medium text-stone-700 mb-1.5"
-                  >
-                    Xác nhận mật khẩu
+                  <label className="block text-xs font-medium text-stone-700 mb-1">
+                    Nhập lại mật khẩu
                   </label>
                   <input
-                    id="admin-password-confirm"
                     type="password"
                     required
                     autoComplete="new-password"
-                    minLength={6}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="Nhập lại mật khẩu"
+                    placeholder="Xác nhận mật khẩu…"
                     className="w-full h-11 px-3.5 rounded-xl border border-stone-300 bg-white text-sm focus:outline-none focus:border-[#7B3D52]"
                   />
                 </div>
@@ -685,13 +702,49 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
               >
                 {authSubmitting
                   ? 'Đang xác thực…'
-                  : isNeedsClaim
-                    ? 'Thiết lập & Vào quản trị'
-                    : 'Đăng nhập quản trị'}
+                  : isFirstRunSetup
+                    ? 'Tạo tài khoản & Đăng nhập'
+                    : 'Đăng nhập'}
               </button>
             </form>
           ) : (
-            <div className="space-y-7">
+            <div className="space-y-6">
+              {pendingConfirm && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="text-sm font-semibold text-stone-900">
+                        {pendingConfirm.title}
+                      </p>
+                      <p className="text-xs text-stone-700 mt-1 leading-relaxed">
+                        {pendingConfirm.description}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPendingConfirm(null)}
+                      className="min-h-[38px] px-3.5 rounded-lg border border-stone-300 bg-white text-xs font-medium text-stone-700 hover:bg-stone-50 cursor-pointer"
+                    >
+                      Hủy bỏ
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const action = pendingConfirm.onConfirm;
+                        setPendingConfirm(null);
+                        void action();
+                      }}
+                      className="min-h-[38px] px-4 rounded-lg bg-[#7B3D52] hover:bg-[#663043] text-white text-xs font-medium cursor-pointer"
+                    >
+                      {pendingConfirm.confirmLabel}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {feedback && (
                 <div
                   className={`rounded-xl px-4 py-3 text-sm border ${
@@ -705,73 +758,119 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
               )}
 
               {busyMessage && (
-                <div className="rounded-xl border border-stone-200 bg-white px-4 py-3 text-sm text-stone-700 space-y-2">
-                  <div className="flex items-center justify-between gap-2.5">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <RefreshCw className="w-4 h-4 animate-spin text-[#7B3D52] shrink-0" />
-                      <span className="truncate">{busyMessage}</span>
-                    </div>
-                    {uploadProgress !== null && (
-                      <span className="text-xs font-semibold tabular-nums text-[#7B3D52] shrink-0">
-                        {uploadProgress}%
-                      </span>
-                    )}
-                  </div>
-                  {uploadProgress !== null && (
-                    <div className="w-full h-1.5 rounded-full bg-stone-200 overflow-hidden">
-                      <div
-                        className="h-full bg-[#7B3D52] transition-all duration-150"
-                        style={{width: `${uploadProgress}%`}}
-                      />
-                    </div>
-                  )}
+                <div className="rounded-xl border border-stone-200 bg-white px-4 py-3 text-sm text-stone-700 flex items-center gap-2.5">
+                  <RefreshCw className="w-4 h-4 animate-spin text-[#7B3D52] shrink-0" />
+                  <span className="truncate">{busyMessage}</span>
                 </div>
               )}
 
-              {/* Section 1: Replace PDF & Edit Current Catalog */}
-              {currentCatalog && (
-                <form onSubmit={handleReplacePdfAndSave} className="space-y-4">
+              {/* Change Password Form */}
+              {showChangePassword && !adminStatus?.configuredViaEnv && (
+                <form
+                  onSubmit={handleChangePassword}
+                  className="rounded-xl border border-stone-300 bg-white p-4 space-y-3"
+                >
                   <div className="flex items-center justify-between">
-                    <h3 className="font-editorial text-xl font-semibold">
-                      Cập nhật catalog đang xem
+                    <h3 className="text-sm font-semibold text-stone-900">
+                      Đổi mật khẩu quản trị
                     </h3>
-                    <span className="text-xs text-stone-500 tabular-nums">
-                      {formatFileSize(currentCatalog.fileSize)}
-                    </span>
-                  </div>
-
-                  <div>
-                    <input
-                      ref={replaceInputRef}
-                      type="file"
-                      accept="application/pdf,.pdf"
-                      className="hidden"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0] || null;
-                        setReplaceFile(file);
-                      }}
-                    />
                     <button
                       type="button"
-                      onClick={() => replaceInputRef.current?.click()}
-                      className="w-full rounded-xl border border-dashed border-stone-300 hover:border-[#7B3D52] bg-white p-4 text-left transition-colors cursor-pointer flex items-center gap-3.5"
+                      onClick={() => setShowChangePassword(false)}
+                      className="text-xs text-stone-500 hover:text-stone-800 cursor-pointer"
                     >
-                      <div className="w-10 h-10 rounded-lg bg-[#7B3D52]/10 text-[#7B3D52] flex items-center justify-center shrink-0">
-                        <FileUp className="w-5 h-5" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm font-medium text-stone-900 truncate">
-                          {replaceFile
-                            ? `Đã chọn: ${replaceFile.name}`
-                            : 'Chọn file PDF mới để thay thế'}
-                        </p>
-                        <p className="text-xs text-stone-500 truncate mt-0.5">
-                          {replaceFile
-                            ? `Dung lượng ${formatFileSize(replaceFile.size)} · Tối đa 200 MB · Tự đặt mặc định`
-                            : `File hiện tại: ${currentCatalog.originalFilename}`}
-                        </p>
-                      </div>
+                      Đóng
                     </button>
+                  </div>
+                  <input
+                    type="password"
+                    required
+                    placeholder="Mật khẩu hiện tại"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
+                  />
+                  <input
+                    type="password"
+                    required
+                    placeholder="Mật khẩu mới (tối thiểu 6 ký tự)"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
+                  />
+                  <input
+                    type="password"
+                    required
+                    placeholder="Nhập lại mật khẩu mới"
+                    value={confirmNewPassword}
+                    onChange={(e) => setConfirmNewPassword(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={changingPassword}
+                    className="w-full h-10 rounded-lg bg-[#1C1817] hover:bg-stone-800 disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                  >
+                    {changingPassword ? 'Đang lưu mật khẩu…' : 'Cập nhật mật khẩu mới'}
+                  </button>
+                </form>
+              )}
+
+              {/* Persistence Status Banner */}
+              <div className="rounded-xl border border-stone-200 bg-white/80 px-4 py-3 flex items-start gap-3 text-xs text-stone-600 leading-relaxed">
+                <Database className="w-4 h-4 text-[#7B3D52] shrink-0 mt-0.5" />
+                <span>{persistenceNotice}</span>
+              </div>
+
+              {/* Section 1: Google Slides Share Link Input for Current Catalog */}
+              {currentCatalog && (
+                <form onSubmit={handleSaveCurrentSubmit} className="space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-editorial text-xl font-semibold">
+                      Link Google Slides hiện tại
+                    </h3>
+                    {currentCatalog.presentationId && (
+                      <button
+                        type="button"
+                        disabled={Boolean(busyMessage)}
+                        onClick={() => void handleSyncExistingSlides()}
+                        className="min-h-[36px] px-3 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5 text-[#7B3D52]" />
+                        <span>Đồng bộ lại</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl border border-stone-200 bg-white p-4 space-y-2.5">
+                    <label className="block text-xs font-medium text-stone-700">
+                      Dán đường dẫn chia sẻ Google Trang trình chiếu
+                    </label>
+                    <div className="relative">
+                      <Link2 className="w-4 h-4 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={slidesInput}
+                        onChange={(e) => setSlidesInput(e.target.value)}
+                        placeholder="https://docs.google.com/presentation/d/.../edit"
+                        className="w-full h-10 pl-9 pr-3 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-[#7B3D52]"
+                      />
+                    </div>
+                    <p className="text-[11px] text-stone-500 leading-relaxed">
+                      Trong Google Slides, bấm <strong>Chia sẻ</strong> → chọn{' '}
+                      <strong>Bất kỳ ai có đường liên kết đều có thể xem</strong>, sau đó dán link vào ô trên.
+                    </p>
+                    {currentCatalog.googleSlidesUrl && (
+                      <a
+                        href={currentCatalog.googleSlidesUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] text-[#7B3D52] hover:underline"
+                      >
+                        <span>Mở file Google Slides đang liên kết</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -789,7 +888,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-stone-600 mb-1">
-                        Thương hiệu / Nhà hàng
+                        Thương hiệu / Đơn vị
                       </label>
                       <input
                         type="text"
@@ -814,16 +913,16 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-stone-600 mb-1">
-                        Kiểu lật trang mặc định
+                        Bố cục trang
                       </label>
                       <select
                         value={editSpreadMode}
                         onChange={(e) => setEditSpreadMode(e.target.value as SpreadMode)}
                         className="w-full h-10 px-3 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-[#7B3D52]"
                       >
-                        <option value="auto">Tự động theo khổ giấy PDF</option>
+                        <option value="auto">Tự động theo khổ trang</option>
                         <option value="single">Luôn hiển thị 1 trang</option>
-                        <option value="spread">Luôn mở 2 trang (trên máy tính)</option>
+                        <option value="spread">Mở 2 trang (trên máy tính)</option>
                       </select>
                     </div>
                   </div>
@@ -845,15 +944,18 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     disabled={Boolean(busyMessage)}
                     className="w-full h-11 rounded-xl bg-[#7B3D52] hover:bg-[#663043] disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                   >
-                    <Upload className="w-4 h-4" />
+                    <Presentation className="w-4 h-4" />
                     <span>
-                      {replaceFile ? 'Tải lên PDF mới & Đặt làm mặc định' : 'Lưu thông tin catalog'}
+                      {slidesInput.trim() &&
+                      extractPresentationId(slidesInput) !== currentCatalog.presentationId
+                        ? 'Áp dụng Google Slides & Đặt mặc định'
+                        : 'Lưu thay đổi'}
                     </span>
                   </button>
                 </form>
               )}
 
-              {/* Section 2: Catalog Library & Add New */}
+              {/* Section 2: Catalog List & Add New Google Slides */}
               <div className="pt-6 border-t border-stone-200 space-y-4">
                 <div className="flex items-center justify-between">
                   <h3 className="font-editorial text-xl font-semibold">
@@ -865,50 +967,40 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     className="min-h-[38px] px-3 py-1.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    <span>{showCreateForm ? 'Đóng' : 'Thêm PDF mới'}</span>
+                    <span>{showCreateForm ? 'Đóng' : 'Thêm Google Slides mới'}</span>
                   </button>
                 </div>
 
                 {showCreateForm && (
                   <form
-                    onSubmit={handleCreateCatalog}
+                    onSubmit={handleCreateSubmit}
                     className="rounded-xl border border-stone-200 bg-white p-4 space-y-3"
                   >
                     <p className="text-sm font-semibold text-stone-900">
-                      Tạo menu / catalog mới (tự động đặt mặc định)
+                      Tạo catalog mới từ link Google Slides (tự đặt mặc định)
                     </p>
+
                     <input
-                      ref={newFileInputRef}
-                      type="file"
-                      accept="application/pdf,.pdf"
-                      className="hidden"
-                      onChange={(e) => setNewFile(e.target.files?.[0] || null)}
+                      type="text"
+                      required
+                      placeholder="Dán link chia sẻ Google Slides (https://docs.google.com/presentation/d/...)"
+                      value={newSlidesInput}
+                      onChange={(e) => setNewSlidesInput(e.target.value)}
+                      className="w-full h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
                     />
-                    <button
-                      type="button"
-                      onClick={() => newFileInputRef.current?.click()}
-                      className="w-full rounded-lg border border-dashed border-stone-300 hover:border-[#7B3D52] p-3 text-left text-xs cursor-pointer flex items-center gap-2.5"
-                    >
-                      <FileUp className="w-4 h-4 text-[#7B3D52] shrink-0" />
-                      <span className="truncate font-medium">
-                        {newFile
-                          ? `${newFile.name} (${formatFileSize(newFile.size)})`
-                          : 'Chọn file PDF từ thiết bị *'}
-                      </span>
-                    </button>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <input
                         type="text"
                         required
-                        placeholder="Tên menu / catalog *"
+                        placeholder="Tên catalog *"
                         value={newTitle}
                         onChange={(e) => setNewTitle(e.target.value)}
                         className="h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
                       />
                       <input
                         type="text"
-                        placeholder="Tên khách sạn / nhà hàng"
+                        placeholder="Thương hiệu / Đơn vị"
                         value={newVenue}
                         onChange={(e) => setNewVenue(e.target.value)}
                         className="h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
@@ -918,7 +1010,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <input
                         type="text"
-                        placeholder="Phân loại (vd: Thực đơn tối)"
+                        placeholder="Phân loại"
                         value={newCategory}
                         onChange={(e) => setNewCategory(e.target.value)}
                         className="h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
@@ -928,7 +1020,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                         onChange={(e) => setNewSpreadMode(e.target.value as SpreadMode)}
                         className="h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
                       >
-                        <option value="auto">Tự động theo khổ PDF</option>
+                        <option value="auto">Tự động theo khổ trang</option>
                         <option value="single">1 trang</option>
                         <option value="spread">2 trang sách</option>
                       </select>
@@ -936,10 +1028,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
 
                     <button
                       type="submit"
-                      disabled={!newFile || Boolean(busyMessage)}
+                      disabled={!newSlidesInput.trim() || !newTitle.trim() || Boolean(busyMessage)}
                       className="w-full h-10 rounded-lg bg-[#1C1817] hover:bg-stone-800 disabled:opacity-45 text-white text-xs font-medium cursor-pointer"
                     >
-                      Tạo &amp; đặt làm mặc định
+                      Tạo catalog &amp; Đặt làm mặc định
                     </button>
                   </form>
                 )}
@@ -948,6 +1040,12 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                   {catalogs.map((item) => {
                     const isDefault = item.id === activeCatalogId;
                     const isViewing = item.id === selectedCatalogId;
+                    const sourceLabel =
+                      item.sourceType === 'slides-public'
+                        ? 'Google Slides'
+                        : item.sourceType === 'upload'
+                          ? 'PDF đã tải lên'
+                          : 'Bản mẫu mặc định';
                     return (
                       <div
                         key={item.id}
@@ -964,7 +1062,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                             {item.title}
                           </p>
                           <p className="text-xs text-stone-500 truncate mt-0.5">
-                            {item.venue} · {formatFileSize(item.fileSize)}
+                            {sourceLabel}
+                            {item.fileSize > 0
+                              ? ` · ${(item.fileSize / (1024 * 1024)).toFixed(1)} MB`
+                              : ''}
                             {isDefault ? ' · Mặc định' : ''}
                           </p>
                         </button>
@@ -973,7 +1074,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                           {!isDefault && (
                             <button
                               type="button"
-                              onClick={() => handleSetActive(item.id)}
+                              onClick={() => void handleSetActive(item.id)}
                               title="Đặt làm mặc định"
                               className="min-h-[36px] px-2.5 rounded-lg border border-stone-200 hover:bg-stone-100 text-xs font-medium cursor-pointer"
                             >
@@ -989,7 +1090,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                           {catalogs.length > 1 && (
                             <button
                               type="button"
-                              onClick={() => handleDeleteCatalog(item.id)}
+                              onClick={() => handleConfirmDelete(item)}
                               aria-label={`Xóa ${item.title}`}
                               className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-stone-500 hover:text-red-700 hover:bg-red-50 cursor-pointer"
                             >
@@ -1001,105 +1102,6 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     );
                   })}
                 </div>
-              </div>
-
-              {/* Section 3: Change Admin Password */}
-              <div className="pt-6 border-t border-stone-200 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-editorial text-xl font-semibold">Bảo mật tài khoản</h3>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowChangePassword((v) => !v);
-                      setPasswordFeedback(null);
-                    }}
-                    className="min-h-[38px] px-3 py-1.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>{showChangePassword ? 'Đóng' : 'Đổi mật khẩu'}</span>
-                  </button>
-                </div>
-
-                {showChangePassword && (
-                  status?.configuredViaEnv ? (
-                    <div className="rounded-xl border border-stone-200 bg-white p-4 text-xs text-stone-600 leading-relaxed">
-                      Mật khẩu quản trị hiện đang được cấu hình qua biến môi trường <strong>ADMIN_PASSCODE</strong> trong phần Secrets nên hãy thay đổi trực tiếp tại đó.
-                    </div>
-                  ) : (
-                    <form
-                      onSubmit={handleChangePassword}
-                      className="rounded-xl border border-stone-200 bg-white p-4 space-y-3"
-                    >
-                      {passwordFeedback && (
-                        <div
-                          className={`rounded-lg px-3 py-2 text-xs border ${
-                            passwordFeedback.type === 'success'
-                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                              : 'bg-red-50 border-red-200 text-red-800'
-                          }`}
-                        >
-                          {passwordFeedback.text}
-                        </div>
-                      )}
-
-                      <div>
-                        <label className="block text-xs font-medium text-stone-600 mb-1">
-                          Mật khẩu hiện tại
-                        </label>
-                        <input
-                          type="password"
-                          required
-                          autoComplete="current-password"
-                          value={currentPassword}
-                          onChange={(e) => setCurrentPassword(e.target.value)}
-                          placeholder="••••••••"
-                          className="w-full h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
-                        />
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <div>
-                          <label className="block text-xs font-medium text-stone-600 mb-1">
-                            Mật khẩu mới
-                          </label>
-                          <input
-                            type="password"
-                            required
-                            minLength={6}
-                            autoComplete="new-password"
-                            value={newPassword}
-                            onChange={(e) => setNewPassword(e.target.value)}
-                            placeholder="Tối thiểu 6 ký tự"
-                            className="w-full h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-medium text-stone-600 mb-1">
-                            Xác nhận mật khẩu mới
-                          </label>
-                          <input
-                            type="password"
-                            required
-                            minLength={6}
-                            autoComplete="new-password"
-                            value={confirmNewPassword}
-                            onChange={(e) => setConfirmNewPassword(e.target.value)}
-                            placeholder="Nhập lại mật khẩu mới"
-                            className="w-full h-10 px-3 rounded-lg border border-stone-300 text-sm focus:outline-none focus:border-[#7B3D52]"
-                          />
-                        </div>
-                      </div>
-
-                      <button
-                        type="submit"
-                        disabled={changingPassword}
-                        className="w-full h-10 rounded-lg bg-[#1C1817] hover:bg-stone-800 disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
-                      >
-                        {changingPassword ? 'Đang cập nhật…' : 'Xác nhận đổi mật khẩu'}
-                      </button>
-                    </form>
-                  )
-                )}
               </div>
             </div>
           )}

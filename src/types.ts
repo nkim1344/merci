@@ -1,5 +1,6 @@
 export type SpreadMode = 'auto' | 'single' | 'spread';
 export type StageBackdrop = 'warm' | 'dark';
+export type CatalogSourceType = 'slides-public' | 'builtin' | 'upload';
 
 export interface CatalogMeta {
   id: string;
@@ -7,6 +8,9 @@ export interface CatalogMeta {
   venue: string;
   category: string;
   description: string;
+  sourceType: CatalogSourceType;
+  googleSlidesUrl?: string;
+  presentationId?: string;
   originalFilename: string;
   fileSize: number;
   spreadMode: SpreadMode;
@@ -15,7 +19,7 @@ export interface CatalogMeta {
 
 export interface CatalogListResponse {
   activeCatalogId: string;
-  publicBaseUrl?: string;
+  persistenceMode?: 'postgres' | 'disk' | 'local';
   catalogs: CatalogMeta[];
 }
 

@@ -5,13 +5,19 @@ import dotenv from 'dotenv';
 import express from 'express';
 import type {NextFunction, Request, Response} from 'express';
 import multer from 'multer';
+import pg from 'pg';
 
 dotenv.config();
 
+const {Pool} = pg;
+
 const PORT = 3000;
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.DATA_DIR?.trim()
+  ? path.resolve(process.env.DATA_DIR.trim())
+  : path.resolve(process.cwd(), 'data');
 const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 const TMP_UPLOADS_DIR = path.resolve(DATA_DIR, 'tmp');
+const SLIDES_CACHE_DIR = path.resolve(DATA_DIR, 'slides-cache');
 const CATALOGS_FILE = path.resolve(DATA_DIR, 'catalogs.json');
 const ADMIN_FILE = path.resolve(DATA_DIR, 'admin.json');
 const BUILTIN_PDF_PATH = path.resolve(
@@ -29,6 +35,8 @@ const MAX_PDF_BYTES = 200 * 1024 * 1024;
 const CHUNK_LIMIT_BYTES = 8 * 1024 * 1024;
 
 type SpreadMode = 'auto' | 'single' | 'spread';
+type CatalogSourceType = 'slides-public' | 'builtin' | 'upload';
+type PersistenceMode = 'postgres' | 'disk' | 'local';
 
 interface StoredCatalog {
   id: string;
@@ -36,7 +44,10 @@ interface StoredCatalog {
   venue: string;
   category: string;
   description: string;
-  pdfSource: 'builtin' | 'upload';
+  sourceType: CatalogSourceType;
+  googleSlidesUrl?: string;
+  presentationId?: string;
+  pdfSource: 'builtin' | 'upload' | 'slides';
   pdfFilename: string;
   originalFilename: string;
   fileSize: number;
@@ -46,7 +57,6 @@ interface StoredCatalog {
 
 interface CatalogStore {
   activeCatalogId: string;
-  publicBaseUrl?: string;
   catalogs: StoredCatalog[];
 }
 
@@ -57,26 +67,220 @@ interface AdminCredentialFile {
   claimedAt: string;
 }
 
+let pgPool: pg.Pool | null = null;
+let persistenceMode: PersistenceMode = process.env.DATA_DIR?.trim() ? 'disk' : 'local';
+let cachedStore: CatalogStore | null = null;
+let cachedAdmin: AdminCredentialFile | null = null;
+
 function ensureDirectories(): void {
   fs.mkdirSync(DATA_DIR, {recursive: true});
   fs.mkdirSync(UPLOADS_DIR, {recursive: true});
   fs.mkdirSync(TMP_UPLOADS_DIR, {recursive: true});
+  fs.mkdirSync(SLIDES_CACHE_DIR, {recursive: true});
 }
 
-function cleanupStaleUploadSessions(): void {
+function getBuiltinPdfSize(): number {
   try {
-    const cutoff = Date.now() - 60 * 60 * 1000;
-    for (const entry of fs.readdirSync(TMP_UPLOADS_DIR)) {
-      const fullPath = path.resolve(TMP_UPLOADS_DIR, entry);
-      if (!fullPath.startsWith(TMP_UPLOADS_DIR + path.sep)) continue;
-      const stat = fs.statSync(fullPath);
-      if (stat.isDirectory() && stat.mtimeMs < cutoff) {
-        fs.rmSync(fullPath, {recursive: true, force: true});
-      }
-    }
+    return fs.statSync(BUILTIN_PDF_PATH).size;
   } catch {
-    // Ignore cleanup errors
+    return 0;
   }
+}
+
+function extractPresentationId(rawInput: string): string | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+
+  const match = trimmed.match(/docs\.google\.com\/presentation\/d\/([a-zA-Z0-9_-]{10,})/i);
+  if (match && match[1] !== 'e') {
+    return match[1];
+  }
+
+  if (/^[a-zA-Z0-9_-]{20,160}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+function buildInitialCatalogStore(): CatalogStore {
+  const envSlidesUrl = process.env.DEFAULT_SLIDES_URL?.trim() || '';
+  const envPresentationId = envSlidesUrl ? extractPresentationId(envSlidesUrl) : null;
+
+  const builtinCatalog: StoredCatalog = {
+    id: 'merci-catalog',
+    title: process.env.DEFAULT_CATALOG_TITLE?.trim() || "Merci's Catalog",
+    venue: process.env.DEFAULT_CATALOG_VENUE?.trim() || 'Merci Wedding & Event Decor',
+    category: 'Catalog Dịch Vụ',
+    description:
+      'Bộ sưu tập trang trí gia tiên, tiệc cưới và sự kiện đặc biệt — Thành lập từ năm 2019 tại Tuy Hòa, Đắk Lắk.',
+    sourceType: envPresentationId ? 'slides-public' : 'builtin',
+    googleSlidesUrl: envPresentationId ? envSlidesUrl : '',
+    presentationId: envPresentationId || '',
+    pdfSource: envPresentationId ? 'slides' : 'builtin',
+    pdfFilename: envPresentationId ? `${envPresentationId}.pdf` : 'merci1_71cdffa6.pdf',
+    originalFilename: envPresentationId ? 'Google Slides' : 'merci1_71cdffa6.pdf',
+    fileSize: envPresentationId ? 0 : getBuiltinPdfSize(),
+    spreadMode: 'auto',
+    updatedAt: new Date().toISOString(),
+  };
+
+  return {
+    activeCatalogId: builtinCatalog.id,
+    catalogs: [builtinCatalog],
+  };
+}
+
+function normalizeStore(raw: Partial<CatalogStore>): CatalogStore | null {
+  if (!Array.isArray(raw.catalogs) || raw.catalogs.length === 0) {
+    return null;
+  }
+  const catalogs: StoredCatalog[] = raw.catalogs.map((item) => {
+    const inferredSource: CatalogSourceType =
+      item.sourceType === 'slides-public' || item.pdfSource === 'slides'
+        ? 'slides-public'
+        : item.sourceType === 'upload' || item.pdfSource === 'upload'
+          ? 'upload'
+          : 'builtin';
+    return {
+      ...item,
+      sourceType: inferredSource,
+      googleSlidesUrl: item.googleSlidesUrl || '',
+      presentationId: item.presentationId || '',
+    };
+  });
+  const activeId = catalogs.some((c) => c.id === raw.activeCatalogId)
+    ? (raw.activeCatalogId as string)
+    : catalogs[0].id;
+  return {
+    activeCatalogId: activeId,
+    catalogs,
+  };
+}
+
+function readDiskCatalogStore(): CatalogStore | null {
+  try {
+    if (!fs.existsSync(CATALOGS_FILE)) return null;
+    const parsed = JSON.parse(fs.readFileSync(CATALOGS_FILE, 'utf8')) as Partial<CatalogStore>;
+    return normalizeStore(parsed);
+  } catch {
+    return null;
+  }
+}
+
+function readDiskAdmin(): AdminCredentialFile | null {
+  try {
+    if (!fs.existsSync(ADMIN_FILE)) return null;
+    const parsed = JSON.parse(fs.readFileSync(ADMIN_FILE, 'utf8')) as Partial<AdminCredentialFile>;
+    if (
+      typeof parsed.salt === 'string' &&
+      typeof parsed.hash === 'string' &&
+      typeof parsed.claimedAt === 'string'
+    ) {
+      return {
+        username:
+          typeof parsed.username === 'string' && parsed.username.trim()
+            ? parsed.username.trim()
+            : 'admin',
+        salt: parsed.salt,
+        hash: parsed.hash,
+        claimedAt: parsed.claimedAt,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function persistKvToPostgres(key: string, value: unknown): Promise<void> {
+  if (!pgPool) return;
+  try {
+    await pgPool.query(
+      `INSERT INTO app_kv (key, value, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [key, JSON.stringify(value)],
+    );
+  } catch (err) {
+    console.error(`Failed to persist ${key} to PostgreSQL:`, err);
+  }
+}
+
+async function initPersistence(): Promise<void> {
+  ensureDirectories();
+
+  const dbUrl = process.env.DATABASE_URL?.trim();
+  if (dbUrl) {
+    try {
+      const isLocal =
+        dbUrl.includes('localhost') ||
+        dbUrl.includes('127.0.0.1') ||
+        dbUrl.includes('sslmode=disable');
+      pgPool = new Pool({
+        connectionString: dbUrl,
+        ssl: isLocal ? undefined : {rejectUnauthorized: false},
+        max: 5,
+      });
+      await pgPool.query(`
+        CREATE TABLE IF NOT EXISTS app_kv (
+          key TEXT PRIMARY KEY,
+          value JSONB NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      persistenceMode = 'postgres';
+
+      const catRow = await pgPool.query('SELECT value FROM app_kv WHERE key = $1', ['catalogs']);
+      if (catRow.rows.length > 0) {
+        const normalized = normalizeStore(catRow.rows[0].value as Partial<CatalogStore>);
+        if (normalized) {
+          cachedStore = normalized;
+          fs.writeFileSync(CATALOGS_FILE, JSON.stringify(normalized, null, 2), 'utf8');
+        }
+      }
+
+      const adminRow = await pgPool.query('SELECT value FROM app_kv WHERE key = $1', ['admin']);
+      if (adminRow.rows.length > 0 && adminRow.rows[0].value) {
+        cachedAdmin = adminRow.rows[0].value as AdminCredentialFile;
+        fs.writeFileSync(ADMIN_FILE, JSON.stringify(cachedAdmin, null, 2), 'utf8');
+      }
+    } catch (err) {
+      console.error('PostgreSQL init failed, falling back to file storage:', err);
+      pgPool = null;
+      persistenceMode = process.env.DATA_DIR?.trim() ? 'disk' : 'local';
+    }
+  }
+
+  if (!cachedStore) {
+    cachedStore = readDiskCatalogStore() ?? buildInitialCatalogStore();
+    fs.writeFileSync(CATALOGS_FILE, JSON.stringify(cachedStore, null, 2), 'utf8');
+    if (pgPool) {
+      await persistKvToPostgres('catalogs', cachedStore);
+    }
+  }
+
+  if (!cachedAdmin) {
+    cachedAdmin = readDiskAdmin();
+    if (cachedAdmin && pgPool) {
+      await persistKvToPostgres('admin', cachedAdmin);
+    }
+  }
+}
+
+function readCatalogStore(): CatalogStore {
+  if (cachedStore) return cachedStore;
+  const fromDisk = readDiskCatalogStore();
+  cachedStore = fromDisk ?? buildInitialCatalogStore();
+  ensureDirectories();
+  fs.writeFileSync(CATALOGS_FILE, JSON.stringify(cachedStore, null, 2), 'utf8');
+  return cachedStore;
+}
+
+function saveCatalogStore(store: CatalogStore): void {
+  ensureDirectories();
+  cachedStore = store;
+  fs.writeFileSync(CATALOGS_FILE, JSON.stringify(store, null, 2), 'utf8');
+  void persistKvToPostgres('catalogs', store);
 }
 
 function getEnvPasscode(): string {
@@ -88,28 +292,9 @@ function getEnvUsername(): string {
 }
 
 function readAdminCredential(): AdminCredentialFile | null {
-  try {
-    if (!fs.existsSync(ADMIN_FILE)) return null;
-    const raw = fs.readFileSync(ADMIN_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<AdminCredentialFile>;
-    if (
-      typeof parsed.salt === 'string' &&
-      typeof parsed.hash === 'string' &&
-      typeof parsed.claimedAt === 'string'
-    ) {
-      return {
-        username: typeof parsed.username === 'string' && parsed.username.trim()
-          ? parsed.username.trim()
-          : 'admin',
-        salt: parsed.salt,
-        hash: parsed.hash,
-        claimedAt: parsed.claimedAt,
-      };
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  if (cachedAdmin) return cachedAdmin;
+  cachedAdmin = readDiskAdmin();
+  return cachedAdmin;
 }
 
 function saveAdminCredential(username: string, password: string): void {
@@ -122,7 +307,9 @@ function saveAdminCredential(username: string, password: string): void {
     hash,
     claimedAt: new Date().toISOString(),
   };
+  cachedAdmin = payload;
   fs.writeFileSync(ADMIN_FILE, JSON.stringify(payload, null, 2), 'utf8');
+  void persistKvToPostgres('admin', payload);
 }
 
 function timingSafeEqualsHexOrUtf8(a: Buffer, b: Buffer): boolean {
@@ -224,78 +411,6 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
-function getBuiltinPdfSize(): number {
-  try {
-    return fs.statSync(BUILTIN_PDF_PATH).size;
-  } catch {
-    return 0;
-  }
-}
-
-function readCatalogStore(): CatalogStore {
-  ensureDirectories();
-  if (!fs.existsSync(CATALOGS_FILE)) {
-    const initialStore: CatalogStore = {
-      activeCatalogId: 'merci-catalog',
-      catalogs: [
-        {
-          id: 'merci-catalog',
-          title: "Merci's Catalog",
-          venue: 'Merci Wedding & Event Decor',
-          category: 'Catalog Dịch Vụ',
-          description:
-            'Bộ sưu tập trang trí gia tiên, tiệc cưới và sự kiện đặc biệt — Thành lập từ năm 2019 tại Tuy Hòa, Đắk Lắk.',
-          pdfSource: 'builtin',
-          pdfFilename: 'merci1_71cdffa6.pdf',
-          originalFilename: 'merci1_71cdffa6.pdf',
-          fileSize: getBuiltinPdfSize(),
-          spreadMode: 'auto',
-          updatedAt: new Date().toISOString(),
-        },
-      ],
-    };
-    fs.writeFileSync(CATALOGS_FILE, JSON.stringify(initialStore, null, 2), 'utf8');
-    return initialStore;
-  }
-
-  try {
-    const raw = fs.readFileSync(CATALOGS_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as CatalogStore;
-    if (Array.isArray(parsed.catalogs) && parsed.catalogs.length > 0) {
-      return parsed;
-    }
-  } catch {
-    // Re-seed below if corrupted
-  }
-
-  const fallbackStore: CatalogStore = {
-    activeCatalogId: 'merci-catalog',
-    catalogs: [
-      {
-        id: 'merci-catalog',
-        title: "Merci's Catalog",
-        venue: 'Merci Wedding & Event Decor',
-        category: 'Catalog Dịch Vụ',
-        description:
-          'Bộ sưu tập trang trí gia tiên, tiệc cưới và sự kiện đặc biệt.',
-        pdfSource: 'builtin',
-        pdfFilename: 'merci1_71cdffa6.pdf',
-        originalFilename: 'merci1_71cdffa6.pdf',
-        fileSize: getBuiltinPdfSize(),
-        spreadMode: 'auto',
-        updatedAt: new Date().toISOString(),
-      },
-    ],
-  };
-  fs.writeFileSync(CATALOGS_FILE, JSON.stringify(fallbackStore, null, 2), 'utf8');
-  return fallbackStore;
-}
-
-function saveCatalogStore(store: CatalogStore): void {
-  ensureDirectories();
-  fs.writeFileSync(CATALOGS_FILE, JSON.stringify(store, null, 2), 'utf8');
-}
-
 function sanitizePublicCatalog(catalog: StoredCatalog) {
   return {
     id: catalog.id,
@@ -303,6 +418,9 @@ function sanitizePublicCatalog(catalog: StoredCatalog) {
     venue: catalog.venue,
     category: catalog.category,
     description: catalog.description,
+    sourceType: catalog.sourceType,
+    googleSlidesUrl: catalog.googleSlidesUrl || '',
+    presentationId: catalog.presentationId || '',
     originalFilename: catalog.originalFilename,
     fileSize: catalog.fileSize,
     spreadMode: catalog.spreadMode,
@@ -364,6 +482,22 @@ function safelyRemoveUploadedPdf(catalog: StoredCatalog): void {
   }
 }
 
+function cleanupStaleUploadSessions(): void {
+  try {
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const entry of fs.readdirSync(TMP_UPLOADS_DIR)) {
+      const fullPath = path.resolve(TMP_UPLOADS_DIR, entry);
+      if (!fullPath.startsWith(TMP_UPLOADS_DIR + path.sep)) continue;
+      const stat = fs.statSync(fullPath);
+      if (stat.isDirectory() && stat.mtimeMs < cutoff) {
+        fs.rmSync(fullPath, {recursive: true, force: true});
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -372,12 +506,56 @@ const upload = multer({
 });
 
 async function startServer() {
-  ensureDirectories();
+  await initPersistence();
   readCatalogStore();
 
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({limit: '1mb'}));
+
+  // Fetch & cache Google Slides PDF export ("Anyone with the link can view")
+  async function ensureGoogleSlidesPdfCached(
+    presentationId: string,
+    forceRefresh = false,
+  ): Promise<{filePath: string; size: number}> {
+    if (!/^[a-zA-Z0-9_-]{10,160}$/.test(presentationId)) {
+      throw new Error('INVALID_PRESENTATION_ID');
+    }
+    ensureDirectories();
+    const cachePath = path.resolve(SLIDES_CACHE_DIR, `${presentationId}.pdf`);
+    if (!cachePath.startsWith(SLIDES_CACHE_DIR + path.sep)) {
+      throw new Error('INVALID_PATH');
+    }
+
+    if (!forceRefresh && fs.existsSync(cachePath)) {
+      const stat = fs.statSync(cachePath);
+      const ageMs = Date.now() - stat.mtimeMs;
+      if (stat.size > 100 && ageMs < 30 * 60 * 1000) {
+        return {filePath: cachePath, size: stat.size};
+      }
+    }
+
+    const exportUrl = `https://docs.google.com/presentation/d/${encodeURIComponent(presentationId)}/export/pdf`;
+    const upstream = await fetch(exportUrl, {
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; MerciCatalogViewer/1.0)',
+      },
+    });
+    if (!upstream.ok) {
+      throw new Error(`UPSTREAM_${upstream.status}`);
+    }
+    const arrayBuf = await upstream.arrayBuffer();
+    const buf = Buffer.from(arrayBuf);
+    if (!isValidPdfBuffer(buf)) {
+      throw new Error('NOT_PUBLIC_OR_INVALID_SLIDES');
+    }
+    if (buf.length > MAX_PDF_BYTES) {
+      throw new Error('SLIDES_TOO_LARGE');
+    }
+    fs.writeFileSync(cachePath, buf);
+    return {filePath: cachePath, size: buf.length};
+  }
 
   // Admin status
   app.get('/api/admin/status', (req: Request, res: Response) => {
@@ -393,7 +571,7 @@ async function startServer() {
     });
   });
 
-  // First-run admin account claim (when env passcode is not set)
+  // First-run admin account claim
   app.post('/api/admin/claim', (req: Request, res: Response) => {
     if (getEnvPasscode().length > 0) {
       res.status(403).json({
@@ -446,7 +624,8 @@ async function startServer() {
   app.post('/api/admin/change-password', requireAdmin, (req: Request, res: Response) => {
     if (getEnvPasscode().length > 0) {
       res.status(400).json({
-        error: 'Mật khẩu đang được cấu hình từ biến môi trường ADMIN_PASSCODE nên không thể đổi tại đây.',
+        error:
+          'Mật khẩu đang được cấu hình từ biến môi trường ADMIN_PASSCODE nên hãy đổi trong phần Environment Variables.',
       });
       return;
     }
@@ -459,7 +638,10 @@ async function startServer() {
     const currentPassword = req.body?.currentPassword;
     const newPassword = req.body?.newPassword;
 
-    if (typeof currentPassword !== 'string' || !verifyCredentials(stored.username, currentPassword)) {
+    if (
+      typeof currentPassword !== 'string' ||
+      !verifyCredentials(stored.username, currentPassword)
+    ) {
       res.status(401).json({error: 'Mật khẩu hiện tại chưa chính xác.'});
       return;
     }
@@ -472,42 +654,252 @@ async function startServer() {
     res.json({ok: true, message: 'Đã đổi mật khẩu quản trị thành công.'});
   });
 
-  // Public catalog list (read-only)
+  // Public catalog list
   app.get('/api/catalogs', (_req: Request, res: Response) => {
     const store = readCatalogStore();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       activeCatalogId: store.activeCatalogId,
-      publicBaseUrl: store.publicBaseUrl || '',
+      persistenceMode,
       catalogs: store.catalogs.map(sanitizePublicCatalog),
     });
   });
 
-  // Admin: Save public base URL for QR & share links
-  app.patch('/api/settings', requireAdmin, (req: Request, res: Response) => {
-    const rawUrl = typeof req.body?.publicBaseUrl === 'string' ? req.body.publicBaseUrl.trim() : '';
-    let normalized = '';
-    if (rawUrl.length > 0) {
-      try {
-        const parsed = new URL(rawUrl);
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          res.status(400).json({error: 'URL công khai phải bắt đầu bằng https:// hoặc http://.'});
-          return;
-        }
-        normalized = parsed.origin;
-      } catch {
-        res.status(400).json({error: 'URL công khai không đúng định dạng.'});
-        return;
-      }
+  // Admin: Save or create catalog from a Google Slides share URL
+  app.post('/api/catalogs/slides', requireAdmin, async (req: Request, res: Response) => {
+    const rawUrl =
+      typeof req.body?.googleSlidesUrl === 'string' ? req.body.googleSlidesUrl.trim() : '';
+    const presentationId = extractPresentationId(rawUrl);
+    if (!presentationId) {
+      res.status(400).json({
+        error:
+          'Đường dẫn Google Slides không hợp lệ. Vui lòng dán link dạng https://docs.google.com/presentation/d/.../edit',
+      });
+      return;
     }
 
+    const normalizedUrl = rawUrl.startsWith('http')
+      ? rawUrl
+      : `https://docs.google.com/presentation/d/${presentationId}/edit`;
+
+    let slideSize = 0;
+    try {
+      const result = await ensureGoogleSlidesPdfCached(presentationId, true);
+      slideSize = result.size;
+    } catch {
+      res.status(400).json({
+        error:
+          'Không thể đọc file Google Slides này. Vui lòng vào Google Slides → Chia sẻ → chọn "Bất kỳ ai có đường liên kết đều có thể xem" rồi thử lại.',
+      });
+      return;
+    }
+
+    const mode = req.body?.mode === 'create' ? 'create' : 'replace';
     const store = readCatalogStore();
-    store.publicBaseUrl = normalized;
+
+    if (mode === 'replace') {
+      const catalogId = String(req.body?.catalogId || '');
+      if (!/^[a-z0-9-]+$/.test(catalogId)) {
+        res.status(400).json({error: 'Mã catalog không hợp lệ.'});
+        return;
+      }
+      const idx = store.catalogs.findIndex((item) => item.id === catalogId);
+      if (idx === -1) {
+        res.status(404).json({error: 'Không tìm thấy catalog cần cập nhật.'});
+        return;
+      }
+      const existing = store.catalogs[idx];
+      safelyRemoveUploadedPdf(existing);
+
+      const updated: StoredCatalog = {
+        ...existing,
+        title: sanitizeText(req.body?.title, 120, existing.title),
+        venue: sanitizeText(req.body?.venue, 120, existing.venue),
+        category: sanitizeText(req.body?.category, 80, existing.category),
+        description:
+          typeof req.body?.description === 'string'
+            ? req.body.description.trim().slice(0, 400)
+            : existing.description,
+        spreadMode: req.body?.spreadMode
+          ? normalizeSpreadMode(req.body.spreadMode)
+          : existing.spreadMode,
+        sourceType: 'slides-public',
+        googleSlidesUrl: normalizedUrl,
+        presentationId,
+        pdfSource: 'slides',
+        pdfFilename: `${presentationId}.pdf`,
+        originalFilename: 'Google Slides',
+        fileSize: slideSize,
+        updatedAt: new Date().toISOString(),
+      };
+
+      store.catalogs[idx] = updated;
+      store.activeCatalogId = updated.id;
+      saveCatalogStore(store);
+
+      res.json({
+        activeCatalogId: store.activeCatalogId,
+        catalog: sanitizePublicCatalog(updated),
+      });
+      return;
+    }
+
+    const title = sanitizeText(req.body?.title, 120, 'Catalog Google Slides');
+    const venue = sanitizeText(req.body?.venue, 120, 'Merci Wedding & Event Decor');
+    const category = sanitizeText(req.body?.category, 80, 'Catalog Dịch Vụ');
+    const description = sanitizeText(req.body?.description, 400, '');
+    const spreadMode = normalizeSpreadMode(req.body?.spreadMode);
+
+    const newCatalog: StoredCatalog = {
+      id: slugifyId(title),
+      title,
+      venue,
+      category,
+      description,
+      sourceType: 'slides-public',
+      googleSlidesUrl: normalizedUrl,
+      presentationId,
+      pdfSource: 'slides',
+      pdfFilename: `${presentationId}.pdf`,
+      originalFilename: 'Google Slides',
+      fileSize: slideSize,
+      spreadMode,
+      updatedAt: new Date().toISOString(),
+    };
+
+    store.catalogs.unshift(newCatalog);
+    store.activeCatalogId = newCatalog.id;
     saveCatalogStore(store);
-    res.json({publicBaseUrl: normalized});
+
+    res.status(201).json({
+      activeCatalogId: store.activeCatalogId,
+      catalog: sanitizePublicCatalog(newCatalog),
+    });
   });
 
-  // Public PDF metadata (exact byte size for chunked/range streaming)
+  // Admin: Re-sync latest slides from Google Slides link
+  app.post('/api/catalogs/:id/sync-slides', requireAdmin, async (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    if (!/^[a-z0-9-]+$/.test(id)) {
+      res.status(400).json({error: 'Mã catalog không hợp lệ.'});
+      return;
+    }
+    const store = readCatalogStore();
+    const idx = store.catalogs.findIndex((item) => item.id === id);
+    if (idx === -1) {
+      res.status(404).json({error: 'Không tìm thấy catalog.'});
+      return;
+    }
+    const existing = store.catalogs[idx];
+    if (!existing.presentationId) {
+      res.status(400).json({error: 'Catalog này chưa gắn link Google Slides.'});
+      return;
+    }
+
+    try {
+      const result = await ensureGoogleSlidesPdfCached(existing.presentationId, true);
+      const updated: StoredCatalog = {
+        ...existing,
+        fileSize: result.size,
+        updatedAt: new Date().toISOString(),
+      };
+      store.catalogs[idx] = updated;
+      saveCatalogStore(store);
+      res.json({
+        activeCatalogId: store.activeCatalogId,
+        catalog: sanitizePublicCatalog(updated),
+      });
+    } catch {
+      res.status(400).json({
+        error:
+          'Không thể đồng bộ lại từ Google Slides. Hãy kiểm tra quyền chia sẻ công khai của link.',
+      });
+    }
+  });
+
+  // Google Slides public PDF metadata
+  app.get('/api/slides/:presentationId/pdf-meta', async (req: Request, res: Response) => {
+    const presentationId = String(req.params.presentationId || '');
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    try {
+      const {size} = await ensureGoogleSlidesPdfCached(presentationId, forceRefresh);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({id: presentationId, size});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'INVALID_PRESENTATION_ID') {
+        res.status(400).json({error: 'Mã Google Slides không hợp lệ.'});
+        return;
+      }
+      res.status(400).json({
+        error:
+          'Không thể đọc Google Slides. Hãy bật quyền "Bất kỳ ai có đường liên kết đều có thể xem" trên file Google Slides.',
+      });
+    }
+  });
+
+  // Google Slides public PDF chunk (<= 4MB per request)
+  app.get('/api/slides/:presentationId/pdf-chunk', async (req: Request, res: Response) => {
+    const presentationId = String(req.params.presentationId || '');
+    try {
+      const {filePath, size} = await ensureGoogleSlidesPdfCached(presentationId, false);
+      const start = Number(req.query.start);
+      const end = Number(req.query.end);
+      const maxChunk = 4 * 1024 * 1024;
+      if (
+        !Number.isInteger(start) ||
+        !Number.isInteger(end) ||
+        start < 0 ||
+        end < start ||
+        end >= size ||
+        end - start + 1 > maxChunk
+      ) {
+        res.status(400).json({error: 'Phạm vi byte yêu cầu không hợp lệ.'});
+        return;
+      }
+
+      const length = end - start + 1;
+      const buffer = Buffer.allocUnsafe(length);
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        let totalRead = 0;
+        while (totalRead < length) {
+          const bytesRead = fs.readSync(
+            fd,
+            buffer,
+            totalRead,
+            length - totalRead,
+            start + totalRead,
+          );
+          if (bytesRead <= 0) break;
+          totalRead += bytesRead;
+        }
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(totalRead === length ? buffer : buffer.subarray(0, totalRead));
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      res.status(404).json({error: 'Không thể tải dữ liệu Google Slides.'});
+    }
+  });
+
+  // Google Slides public PDF stream (<= 32MB)
+  app.get('/api/slides/:presentationId/pdf', async (req: Request, res: Response) => {
+    const presentationId = String(req.params.presentationId || '');
+    try {
+      const {filePath} = await ensureGoogleSlidesPdfCached(presentationId, false);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', 'inline; filename="slides-catalog.pdf"');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(filePath);
+    } catch {
+      res.status(404).json({error: 'Không thể tải Google Slides.'});
+    }
+  });
+
+  // Built-in / uploaded PDF metadata
   app.get('/api/catalogs/:id/pdf-meta', (req: Request, res: Response) => {
     const id = String(req.params.id || '');
     if (!/^[a-z0-9-]+$/.test(id)) {
@@ -535,7 +927,7 @@ async function startServer() {
     });
   });
 
-  // Public PDF byte chunk (max 4MB per request to stay below Cloud Run 32MB response cap)
+  // Built-in / uploaded PDF chunk
   app.get('/api/catalogs/:id/pdf-chunk', (req: Request, res: Response) => {
     const id = String(req.params.id || '');
     if (!/^[a-z0-9-]+$/.test(id)) {
@@ -595,7 +987,7 @@ async function startServer() {
     }
   });
 
-  // Public PDF stream for viewer & guest share links (<= 32MB)
+  // Built-in / uploaded PDF stream
   app.get('/api/catalogs/:id/pdf', (req: Request, res: Response) => {
     const id = String(req.params.id || '');
     if (!/^[a-z0-9-]+$/.test(id)) {
@@ -621,7 +1013,7 @@ async function startServer() {
     res.sendFile(filePath);
   });
 
-  // Admin: Initialize chunked PDF upload (bypasses 32MB proxy body limits)
+  // Chunked upload routes kept for legacy compatibility
   app.post('/api/uploads/init', requireAdmin, (req: Request, res: Response) => {
     cleanupStaleUploadSessions();
     const filename = sanitizeText(req.body?.filename, 140, 'catalog.pdf');
@@ -629,9 +1021,7 @@ async function startServer() {
     const totalChunks = Number(req.body?.totalChunks);
 
     if (!Number.isFinite(totalSize) || totalSize <= 0 || totalSize > MAX_PDF_BYTES) {
-      res.status(400).json({
-        error: 'Dung lượng tệp PDF phải lớn hơn 0 và tối đa 200 MB.',
-      });
+      res.status(400).json({error: 'Dung lượng tệp PDF phải lớn hơn 0 và tối đa 200 MB.'});
       return;
     }
     if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 200) {
@@ -655,7 +1045,6 @@ async function startServer() {
     res.json({uploadId});
   });
 
-  // Admin: Receive one binary chunk (<= 8MB)
   app.post(
     '/api/uploads/:uploadId/chunk',
     requireAdmin,
@@ -666,55 +1055,40 @@ async function startServer() {
         res.status(400).json({error: 'Mã phiên tải lên không hợp lệ.'});
         return;
       }
-
       const sessionDir = path.resolve(TMP_UPLOADS_DIR, uploadId);
       if (!sessionDir.startsWith(TMP_UPLOADS_DIR + path.sep) || !fs.existsSync(sessionDir)) {
         res.status(404).json({error: 'Phiên tải lên không tồn tại hoặc đã hết hạn.'});
         return;
       }
-
-      const metaPath = path.resolve(sessionDir, 'meta.json');
-      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
-        totalChunks: number;
-      };
-
+      const meta = JSON.parse(
+        fs.readFileSync(path.resolve(sessionDir, 'meta.json'), 'utf8'),
+      ) as {totalChunks: number};
       const index = Number(req.query.index);
       if (!Number.isInteger(index) || index < 0 || index >= meta.totalChunks) {
         res.status(400).json({error: 'Thứ tự mảnh dữ liệu không hợp lệ.'});
         return;
       }
-
       const chunkBuffer = req.body;
       if (!Buffer.isBuffer(chunkBuffer) || chunkBuffer.length === 0) {
         res.status(400).json({error: 'Dữ liệu tải lên trống.'});
         return;
       }
-
       if (index === 0 && !isValidPdfBuffer(chunkBuffer)) {
         fs.rmSync(sessionDir, {recursive: true, force: true});
         res.status(400).json({error: 'Tệp tải lên không đúng định dạng PDF hợp lệ.'});
         return;
       }
-
-      const partPath = path.resolve(sessionDir, `${index}.part`);
-      if (!partPath.startsWith(sessionDir + path.sep)) {
-        res.status(400).json({error: 'Đường dẫn mảnh dữ liệu không hợp lệ.'});
-        return;
-      }
-
-      fs.writeFileSync(partPath, chunkBuffer);
+      fs.writeFileSync(path.resolve(sessionDir, `${index}.part`), chunkBuffer);
       res.json({ok: true, index});
     },
   );
 
-  // Admin: Assemble chunks and save/update catalog
   app.post('/api/uploads/:uploadId/commit', requireAdmin, (req: Request, res: Response) => {
     const uploadId = String(req.params.uploadId || '');
     if (!/^[0-9a-f-]{36}$/i.test(uploadId)) {
       res.status(400).json({error: 'Mã phiên tải lên không hợp lệ.'});
       return;
     }
-
     const sessionDir = path.resolve(TMP_UPLOADS_DIR, uploadId);
     if (!sessionDir.startsWith(TMP_UPLOADS_DIR + path.sep) || !fs.existsSync(sessionDir)) {
       res.status(404).json({error: 'Phiên tải lên không tồn tại hoặc đã hết hạn.'});
@@ -726,27 +1100,13 @@ async function startServer() {
         fs.readFileSync(path.resolve(sessionDir, 'meta.json'), 'utf8'),
       ) as {filename: string; totalSize: number; totalChunks: number};
 
-      for (let i = 0; i < meta.totalChunks; i++) {
-        const partPath = path.resolve(sessionDir, `${i}.part`);
-        if (!fs.existsSync(partPath)) {
-          res.status(400).json({error: `Thiếu phần dữ liệu số ${i + 1}. Vui lòng tải lại.`});
-          return;
-        }
-      }
-
       const newFilename = `${crypto.randomUUID()}.pdf`;
       const targetPath = path.resolve(UPLOADS_DIR, newFilename);
-      if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
-        res.status(400).json({error: 'Đường dẫn lưu tệp không hợp lệ.'});
-        return;
-      }
-
       const fd = fs.openSync(targetPath, 'w');
       let assembledBytes = 0;
       try {
         for (let i = 0; i < meta.totalChunks; i++) {
-          const partPath = path.resolve(sessionDir, `${i}.part`);
-          const partBuf = fs.readFileSync(partPath);
+          const partBuf = fs.readFileSync(path.resolve(sessionDir, `${i}.part`));
           if (i === 0 && !isValidPdfBuffer(partBuf)) {
             throw new Error('INVALID_PDF_MAGIC');
           }
@@ -757,22 +1117,11 @@ async function startServer() {
         fs.closeSync(fd);
       }
 
-      if (assembledBytes !== meta.totalSize) {
-        fs.rmSync(targetPath, {force: true});
-        res.status(400).json({error: 'Kích thước tệp sau khi ghép không khớp. Vui lòng thử lại.'});
-        return;
-      }
-
       const mode = req.body?.mode === 'create' ? 'create' : 'replace';
       const store = readCatalogStore();
 
       if (mode === 'replace') {
         const catalogId = String(req.body?.catalogId || '');
-        if (!/^[a-z0-9-]+$/.test(catalogId)) {
-          fs.rmSync(targetPath, {force: true});
-          res.status(400).json({error: 'Mã catalog không hợp lệ.'});
-          return;
-        }
         const idx = store.catalogs.findIndex((item) => item.id === catalogId);
         if (idx === -1) {
           fs.rmSync(targetPath, {force: true});
@@ -781,7 +1130,6 @@ async function startServer() {
         }
         const existing = store.catalogs[idx];
         safelyRemoveUploadedPdf(existing);
-
         const updated: StoredCatalog = {
           ...existing,
           title: sanitizeText(req.body?.title, 120, existing.title),
@@ -794,17 +1142,18 @@ async function startServer() {
           spreadMode: req.body?.spreadMode
             ? normalizeSpreadMode(req.body.spreadMode)
             : existing.spreadMode,
+          sourceType: 'upload',
+          googleSlidesUrl: '',
+          presentationId: '',
           pdfSource: 'upload',
           pdfFilename: newFilename,
           originalFilename: meta.filename,
           fileSize: assembledBytes,
           updatedAt: new Date().toISOString(),
         };
-
         store.catalogs[idx] = updated;
         store.activeCatalogId = updated.id;
         saveCatalogStore(store);
-
         res.json({
           activeCatalogId: store.activeCatalogId,
           catalog: sanitizePublicCatalog(updated),
@@ -813,184 +1162,35 @@ async function startServer() {
       }
 
       const title = sanitizeText(req.body?.title, 120, 'Catalog Mới');
-      const venue = sanitizeText(req.body?.venue, 120, 'Hospitality & Dining');
-      const category = sanitizeText(req.body?.category, 80, 'Menu & Catalog');
-      const description = sanitizeText(req.body?.description, 400, '');
-      const spreadMode = normalizeSpreadMode(req.body?.spreadMode);
-      const makeActive = req.body?.setActive !== false && req.body?.setActive !== 'false';
-
       const newCatalog: StoredCatalog = {
         id: slugifyId(title),
         title,
-        venue,
-        category,
-        description,
+        venue: sanitizeText(req.body?.venue, 120, 'Merci Wedding & Event Decor'),
+        category: sanitizeText(req.body?.category, 80, 'Catalog Dịch Vụ'),
+        description: sanitizeText(req.body?.description, 400, ''),
+        sourceType: 'upload',
+        googleSlidesUrl: '',
+        presentationId: '',
         pdfSource: 'upload',
         pdfFilename: newFilename,
         originalFilename: meta.filename,
         fileSize: assembledBytes,
-        spreadMode,
+        spreadMode: normalizeSpreadMode(req.body?.spreadMode),
         updatedAt: new Date().toISOString(),
       };
-
       store.catalogs.unshift(newCatalog);
-      if (makeActive) {
-        store.activeCatalogId = newCatalog.id;
-      }
+      store.activeCatalogId = newCatalog.id;
       saveCatalogStore(store);
-
       res.status(201).json({
         activeCatalogId: store.activeCatalogId,
         catalog: sanitizePublicCatalog(newCatalog),
       });
-    } catch (err) {
-      if (err instanceof Error && err.message === 'INVALID_PDF_MAGIC') {
-        res.status(400).json({error: 'Tệp tải lên không đúng định dạng PDF hợp lệ.'});
-        return;
-      }
+    } catch {
       res.status(500).json({error: 'Không thể hoàn tất lưu tệp PDF trên máy chủ.'});
     } finally {
       fs.rmSync(sessionDir, {recursive: true, force: true});
     }
   });
-
-  // Admin: Create a new catalog with PDF
-  app.post(
-    '/api/catalogs',
-    requireAdmin,
-    upload.single('pdf'),
-    (req: Request, res: Response) => {
-      if (!req.file) {
-        res.status(400).json({error: 'Vui lòng chọn tệp PDF để tải lên.'});
-        return;
-      }
-      if (!isValidPdfBuffer(req.file.buffer)) {
-        res.status(400).json({error: 'Tệp tải lên không đúng định dạng PDF hợp lệ.'});
-        return;
-      }
-
-      const title = sanitizeText(req.body?.title, 120, 'Catalog Mới');
-      const venue = sanitizeText(req.body?.venue, 120, 'Hospitality & Dining');
-      const category = sanitizeText(req.body?.category, 80, 'Menu & Catalog');
-      const description = sanitizeText(req.body?.description, 400, '');
-      const spreadMode = normalizeSpreadMode(req.body?.spreadMode);
-      const makeActive = req.body?.setActive === 'true' || req.body?.setActive === true;
-
-      const filename = `${crypto.randomUUID()}.pdf`;
-      const targetPath = path.resolve(UPLOADS_DIR, filename);
-      if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
-        res.status(400).json({error: 'Đường dẫn lưu tệp không hợp lệ.'});
-        return;
-      }
-
-      fs.writeFileSync(targetPath, req.file.buffer);
-      const id = slugifyId(title);
-      const originalFilename = sanitizeText(
-        Buffer.from(req.file.originalname || 'catalog.pdf', 'latin1').toString('utf8'),
-        140,
-        'catalog.pdf',
-      );
-
-      const newCatalog: StoredCatalog = {
-        id,
-        title,
-        venue,
-        category,
-        description,
-        pdfSource: 'upload',
-        pdfFilename: filename,
-        originalFilename,
-        fileSize: req.file.size,
-        spreadMode,
-        updatedAt: new Date().toISOString(),
-      };
-
-      const store = readCatalogStore();
-      store.catalogs.unshift(newCatalog);
-      if (makeActive) {
-        store.activeCatalogId = newCatalog.id;
-      }
-      saveCatalogStore(store);
-
-      res.status(201).json({
-        activeCatalogId: store.activeCatalogId,
-        catalog: sanitizePublicCatalog(newCatalog),
-      });
-    },
-  );
-
-  // Admin: Replace/update PDF file on an existing catalog
-  app.post(
-    '/api/catalogs/:id/pdf',
-    requireAdmin,
-    upload.single('pdf'),
-    (req: Request, res: Response) => {
-      const id = String(req.params.id || '');
-      if (!/^[a-z0-9-]+$/.test(id)) {
-        res.status(400).json({error: 'Mã catalog không hợp lệ.'});
-        return;
-      }
-      if (!req.file) {
-        res.status(400).json({error: 'Vui lòng chọn tệp PDF mới.'});
-        return;
-      }
-      if (!isValidPdfBuffer(req.file.buffer)) {
-        res.status(400).json({error: 'Tệp tải lên không đúng định dạng PDF hợp lệ.'});
-        return;
-      }
-
-      const store = readCatalogStore();
-      const idx = store.catalogs.findIndex((item) => item.id === id);
-      if (idx === -1) {
-        res.status(404).json({error: 'Không tìm thấy catalog cần cập nhật.'});
-        return;
-      }
-
-      const existing = store.catalogs[idx];
-      const newFilename = `${crypto.randomUUID()}.pdf`;
-      const targetPath = path.resolve(UPLOADS_DIR, newFilename);
-      if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
-        res.status(400).json({error: 'Đường dẫn lưu tệp không hợp lệ.'});
-        return;
-      }
-
-      fs.writeFileSync(targetPath, req.file.buffer);
-      safelyRemoveUploadedPdf(existing);
-
-      const originalFilename = sanitizeText(
-        Buffer.from(req.file.originalname || 'catalog.pdf', 'latin1').toString('utf8'),
-        140,
-        'catalog.pdf',
-      );
-
-      const updated: StoredCatalog = {
-        ...existing,
-        title: sanitizeText(req.body?.title, 120, existing.title),
-        venue: sanitizeText(req.body?.venue, 120, existing.venue),
-        category: sanitizeText(req.body?.category, 80, existing.category),
-        description:
-          typeof req.body?.description === 'string'
-            ? req.body.description.trim().slice(0, 400)
-            : existing.description,
-        spreadMode: req.body?.spreadMode
-          ? normalizeSpreadMode(req.body.spreadMode)
-          : existing.spreadMode,
-        pdfSource: 'upload',
-        pdfFilename: newFilename,
-        originalFilename,
-        fileSize: req.file.size,
-        updatedAt: new Date().toISOString(),
-      };
-
-      store.catalogs[idx] = updated;
-      saveCatalogStore(store);
-
-      res.json({
-        activeCatalogId: store.activeCatalogId,
-        catalog: sanitizePublicCatalog(updated),
-      });
-    },
-  );
 
   // Admin: Update metadata or active catalog selection
   app.patch('/api/catalogs/:id', requireAdmin, (req: Request, res: Response) => {
@@ -1110,7 +1310,9 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Catalog server listening on http://0.0.0.0:${PORT}`);
+    console.log(
+      `Catalog server listening on http://0.0.0.0:${PORT} (persistence=${persistenceMode})`,
+    );
   });
 }
 

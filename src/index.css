@@ -24,35 +24,11 @@
   }
 }
 
-/* 3D Book Page Flip Engine */
-.book-stage-perspective {
-  perspective: 2600px;
-  perspective-origin: 50% 48%;
-}
-
-.book-leaf-3d {
-  transform-style: preserve-3d;
-  will-change: transform, opacity;
-}
-
-.book-leaf-face {
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
-}
-
-.book-leaf-face-back {
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
-  transform: rotateY(180deg);
-}
-
-/* Paper edge stacks for book realism */
+/* Paper edge stacks & editorial elevation */
 .book-stack-right {
   box-shadow:
     3px 0 0 rgba(235, 228, 216, 0.92),
     4px 0 0 rgba(28, 24, 23, 0.14),
-    6px 0 0 rgba(227, 218, 203, 0.85),
-    7px 0 0 rgba(28, 24, 23, 0.1),
     16px 24px 52px rgba(12, 9, 8, 0.34);
 }
 
@@ -60,191 +36,85 @@
   box-shadow:
     -3px 0 0 rgba(235, 228, 216, 0.92),
     -4px 0 0 rgba(28, 24, 23, 0.14),
-    -6px 0 0 rgba(227, 218, 203, 0.85),
-    -7px 0 0 rgba(28, 24, 23, 0.1),
     -16px 24px 52px rgba(12, 9, 8, 0.34);
 }
 
 .book-folio-shadow {
   box-shadow:
-    3px 0 0 rgba(235, 228, 216, 0.85),
-    0 24px 60px -12px rgba(10, 8, 7, 0.42);
+    0 24px 60px -12px rgba(10, 8, 7, 0.42),
+    0 4px 16px -4px rgba(10, 8, 7, 0.22);
 }
 
-/* Silky GPU-composited 2-page spread flip */
-@keyframes flipForwardSpread {
+/* GPU-composited Dissolve (Tan biến) transition for vertical swipe up/down */
+@keyframes dissolveOutNext {
   0% {
-    transform: rotateY(0deg);
-  }
-  100% {
-    transform: rotateY(-180deg);
-  }
-}
-
-@keyframes flipBackwardSpread {
-  0% {
-    transform: rotateY(0deg);
-  }
-  100% {
-    transform: rotateY(180deg);
-  }
-}
-
-@keyframes leafFrontShade {
-  0% {
-    opacity: 0;
-  }
-  50% {
-    opacity: 0.22;
-  }
-  100% {
-    opacity: 0.38;
-  }
-}
-
-@keyframes leafBackShade {
-  0% {
-    opacity: 0.38;
-  }
-  50% {
-    opacity: 0.14;
-  }
-  100% {
-    opacity: 0;
-  }
-}
-
-@keyframes underCastShadowFadeOut {
-  0% {
-    opacity: 0.28;
-  }
-  100% {
-    opacity: 0;
-  }
-}
-
-/* Ultra-smooth Single Folio Book Turn (Mobile + Fullview + Landscape) */
-@keyframes folioTurnOutNext {
-  0% {
-    transform: rotateY(var(--start-deg, 0deg)) translate3d(0, 0, 4px);
     opacity: 1;
-  }
-  55% {
-    transform: rotateY(-54deg) translate3d(-2%, 0, 12px);
-    opacity: 0.92;
+    transform: translate3d(0, var(--drag-y, 0px), 0) scale(1);
   }
   100% {
-    transform: rotateY(-88deg) translate3d(-4%, 0, 0);
     opacity: 0;
+    transform: translate3d(0, -18px, 0) scale(0.976);
   }
 }
 
-@keyframes folioRevealUnderNext {
+@keyframes dissolveInNext {
   0% {
-    transform: scale(0.985) translate3d(6px, 0, 0);
-  }
-  100% {
-    transform: scale(1) translate3d(0, 0, 0);
-  }
-}
-
-@keyframes folioTurnInPrev {
-  0% {
-    transform: rotateY(-86deg) translate3d(-4%, 0, 0);
     opacity: 0;
-  }
-  32% {
-    opacity: 0.92;
+    transform: translate3d(0, 18px, 0) scale(1.016);
   }
   100% {
-    transform: rotateY(0deg) translate3d(0, 0, 4px);
     opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
-@keyframes folioRecedeUnderPrev {
+@keyframes dissolveOutPrev {
   0% {
-    transform: scale(1) translate3d(0, 0, 0);
-  }
-  100% {
-    transform: scale(0.986) translate3d(5px, 0, 0);
-  }
-}
-
-@keyframes folioUnderVeilClear {
-  0% {
-    opacity: 0.24;
+    opacity: 1;
+    transform: translate3d(0, var(--drag-y, 0px), 0) scale(1);
   }
   100% {
     opacity: 0;
+    transform: translate3d(0, 18px, 0) scale(0.976);
   }
 }
 
-@keyframes folioUnderVeilDarken {
+@keyframes dissolveInPrev {
   0% {
     opacity: 0;
+    transform: translate3d(0, -18px, 0) scale(1.016);
   }
   100% {
-    opacity: 0.2;
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
-.animate-flip-forward-spread {
-  animation: flipForwardSpread 640ms cubic-bezier(0.22, 0.85, 0.32, 1) forwards;
+.animate-dissolve-out-next {
+  will-change: transform, opacity;
+  animation: dissolveOutNext 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-.animate-flip-backward-spread {
-  animation: flipBackwardSpread 640ms cubic-bezier(0.22, 0.85, 0.32, 1) forwards;
+.animate-dissolve-in-next {
+  will-change: transform, opacity;
+  animation: dissolveInNext 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-.animate-leaf-front-shade {
-  animation: leafFrontShade 640ms cubic-bezier(0.22, 0.85, 0.32, 1) forwards;
+.animate-dissolve-out-prev {
+  will-change: transform, opacity;
+  animation: dissolveOutPrev 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-.animate-leaf-back-shade {
-  animation: leafBackShade 640ms cubic-bezier(0.22, 0.85, 0.32, 1) forwards;
-}
-
-.animate-cast-shadow-out {
-  animation: underCastShadowFadeOut 640ms cubic-bezier(0.22, 0.85, 0.32, 1) forwards;
-}
-
-.animate-folio-out-next {
-  animation: folioTurnOutNext 600ms cubic-bezier(0.19, 1, 0.22, 1) forwards;
-}
-
-.animate-folio-under-next {
-  animation: folioRevealUnderNext 600ms cubic-bezier(0.19, 1, 0.22, 1) forwards;
-}
-
-.animate-folio-in-prev {
-  animation: folioTurnInPrev 600ms cubic-bezier(0.19, 1, 0.22, 1) forwards;
-}
-
-.animate-folio-under-prev {
-  animation: folioRecedeUnderPrev 600ms cubic-bezier(0.19, 1, 0.22, 1) forwards;
-}
-
-.animate-folio-veil-clear {
-  animation: folioUnderVeilClear 600ms cubic-bezier(0.19, 1, 0.22, 1) forwards;
-}
-
-.animate-folio-veil-darken {
-  animation: folioUnderVeilDarken 600ms cubic-bezier(0.19, 1, 0.22, 1) forwards;
+.animate-dissolve-in-prev {
+  will-change: transform, opacity;
+  animation: dissolveInPrev 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-flip-forward-spread,
-  .animate-flip-backward-spread,
-  .animate-leaf-front-shade,
-  .animate-leaf-back-shade,
-  .animate-cast-shadow-out,
-  .animate-folio-out-next,
-  .animate-folio-under-next,
-  .animate-folio-in-prev,
-  .animate-folio-under-prev,
-  .animate-folio-veil-clear,
-  .animate-folio-veil-darken {
+  .animate-dissolve-out-next,
+  .animate-dissolve-in-next,
+  .animate-dissolve-out-prev,
+  .animate-dissolve-in-prev {
     animation: none !important;
   }
 }

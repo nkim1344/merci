@@ -65,13 +65,13 @@ const DIRECT_PDF_LIMIT_BYTES = 12 * 1024 * 1024;
 const MAX_RANGE_FETCH_BYTES = 4 * 1024 * 1024;
 
 class ChunkedPdfRangeTransport extends pdfjsLib.PDFDataRangeTransport {
-  private catalogId: string;
+  private basePrefix: string;
   private version: string;
   private aborted = false;
 
-  constructor(length: number, catalogId: string, version: string) {
+  constructor(length: number, basePrefix: string, version: string) {
     super(length, null, false);
-    this.catalogId = catalogId;
+    this.basePrefix = basePrefix;
     this.version = version;
   }
 
@@ -97,7 +97,7 @@ class ChunkedPdfRangeTransport extends pdfjsLib.PDFDataRangeTransport {
         const sliceLen = Math.min(MAX_RANGE_FETCH_BYTES, totalLen - offset);
         const sliceEndInclusive = sliceStart + sliceLen - 1;
 
-        const url = `/api/catalogs/${encodeURIComponent(this.catalogId)}/pdf-chunk?start=${sliceStart}&end=${sliceEndInclusive}&v=${encodeURIComponent(this.version)}`;
+        const url = `${this.basePrefix}/pdf-chunk?start=${sliceStart}&end=${sliceEndInclusive}&v=${encodeURIComponent(this.version)}`;
         const res = await fetch(url, {cache: 'no-cache'});
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
@@ -133,18 +133,25 @@ export class PdfCatalogRenderer {
   private destroyed = false;
 
   async load(
-    catalogId: string,
+    sourceId: string,
     updatedAt: string,
+    sourceKind: 'catalog' | 'slides' = 'catalog',
   ): Promise<{numPages: number; pages: PdfPageInfo[]}> {
     this.destroy();
     this.destroyed = false;
 
+    const basePrefix =
+      sourceKind === 'slides'
+        ? `/api/slides/${encodeURIComponent(sourceId)}`
+        : `/api/catalogs/${encodeURIComponent(sourceId)}`;
+
     const metaRes = await fetch(
-      `/api/catalogs/${encodeURIComponent(catalogId)}/pdf-meta?v=${encodeURIComponent(updatedAt)}`,
+      `${basePrefix}/pdf-meta?v=${encodeURIComponent(updatedAt)}`,
       {cache: 'no-store'},
     );
     if (!metaRes.ok) {
-      throw new Error(`Máy chủ phản hồi lỗi (${metaRes.status})`);
+      const errJson = (await metaRes.json().catch(() => ({}))) as {error?: string};
+      throw new Error(errJson.error || `Máy chủ phản hồi lỗi (${metaRes.status})`);
     }
     const meta = (await metaRes.json()) as {size: number};
     if (this.destroyed) {
@@ -153,7 +160,7 @@ export class PdfCatalogRenderer {
 
     let loadingTask: PDFDocumentLoadingTask;
     if (meta.size > DIRECT_PDF_LIMIT_BYTES) {
-      const transport = new ChunkedPdfRangeTransport(meta.size, catalogId, updatedAt);
+      const transport = new ChunkedPdfRangeTransport(meta.size, basePrefix, updatedAt);
       loadingTask = pdfjsLib.getDocument({
         range: transport,
         rangeChunkSize: 2 * 1024 * 1024,
@@ -161,7 +168,7 @@ export class PdfCatalogRenderer {
         disableAutoFetch: true,
       });
     } else {
-      const url = `/api/catalogs/${encodeURIComponent(catalogId)}/pdf?v=${encodeURIComponent(updatedAt)}`;
+      const url = `${basePrefix}/pdf?v=${encodeURIComponent(updatedAt)}`;
       loadingTask = pdfjsLib.getDocument({
         url,
         withCredentials: false,

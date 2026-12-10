@@ -43,13 +43,14 @@ export default function App() {
 
   const [catalogs, setCatalogs] = useState<CatalogMeta[]>([]);
   const [activeCatalogId, setActiveCatalogId] = useState<string>('');
+  const [persistenceMode, setPersistenceMode] = useState<'postgres' | 'disk' | 'local'>('local');
   const [selectedCatalogId, setSelectedCatalogId] = useState<string>(
     initialParams.catalogParam || '',
   );
   const [loadingCatalogs, setLoadingCatalogs] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
-  // PDF rendering state
+  // PDF / Google Slides rendering state
   const rendererRef = useRef<PdfCatalogRenderer | null>(null);
   const [pages, setPages] = useState<PdfPageInfo[]>([]);
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -66,7 +67,7 @@ export default function App() {
   const [isFullview, setIsFullview] = useState<boolean>(false);
   const [fullviewChromeVisible, setFullviewChromeVisible] = useState<boolean>(true);
 
-  // Modals & Drawers
+  // Drawers & Admin token (kept in memory only)
   const [tocOpen, setTocOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
   const [adminToken, setAdminToken] = useState<string | null>(null);
@@ -82,40 +83,49 @@ export default function App() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // Sync browser fullscreen exits (Esc key)
+  // Sync browser fullscreen exits
   useEffect(() => {
     const onFullscreenChange = () => {
       if (!document.fullscreenElement && isFullview) {
-        // Allow CSS fullview to stay or exit cleanly if browser triggered exit
+        // Allow CSS fullview to stay active cleanly
       }
     };
     document.addEventListener('fullscreenchange', onFullscreenChange);
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
   }, [isFullview]);
 
-  const fetchCatalogs = useCallback(async (preferredId?: string) => {
-    setLoadingCatalogs(true);
-    setCatalogError(null);
-    try {
-      const res = await fetch('/api/catalogs', {cache: 'no-store'});
-      if (!res.ok) throw new Error('Không thể tải danh sách catalog.');
-      const data = (await res.json()) as CatalogListResponse;
-      setCatalogs(data.catalogs);
-      setActiveCatalogId(data.activeCatalogId);
+  const fetchCatalogs = useCallback(
+    async (preferredId?: string) => {
+      setLoadingCatalogs(true);
+      setCatalogError(null);
+      try {
+        const res = await fetch('/api/catalogs', {cache: 'no-store'});
+        if (!res.ok) {
+          throw new Error('Không thể tải danh sách catalog từ máy chủ.');
+        }
+        const data = (await res.json()) as CatalogListResponse;
+        setCatalogs(data.catalogs);
+        setActiveCatalogId(data.activeCatalogId);
+        if (data.persistenceMode) {
+          setPersistenceMode(data.persistenceMode);
+        }
 
-      setSelectedCatalogId((prev) => {
-        const candidate = preferredId || prev || initialParams.catalogParam || data.activeCatalogId;
-        const exists = data.catalogs.some((c) => c.id === candidate);
-        return exists ? candidate : data.activeCatalogId;
-      });
-    } catch (err) {
-      setCatalogError(
-        err instanceof Error ? err.message : 'Lỗi kết nối khi tải catalog.',
-      );
-    } finally {
-      setLoadingCatalogs(false);
-    }
-  }, [initialParams.catalogParam]);
+        setSelectedCatalogId((prev) => {
+          const candidate =
+            preferredId || prev || initialParams.catalogParam || data.activeCatalogId;
+          const exists = data.catalogs.some((c) => c.id === candidate);
+          return exists ? candidate : data.activeCatalogId;
+        });
+      } catch (err) {
+        setCatalogError(
+          err instanceof Error ? err.message : 'Lỗi kết nối khi tải catalog.',
+        );
+      } finally {
+        setLoadingCatalogs(false);
+      }
+    },
+    [initialParams.catalogParam],
+  );
 
   useEffect(() => {
     void fetchCatalogs();
@@ -137,7 +147,7 @@ export default function App() {
     }
   }, [currentCatalog?.title, currentCatalog?.venue]);
 
-  // Load PDF whenever active catalog or its updatedAt timestamp changes
+  // Load Google Slides or PDF whenever active catalog or updatedAt timestamp changes
   useEffect(() => {
     if (!currentCatalog) return;
     let cancelled = false;
@@ -154,14 +164,22 @@ export default function App() {
     setCurrentPage(1);
     setManualLayout(null);
 
+    const loadKind: 'slides' | 'catalog' =
+      currentCatalog.sourceType === 'slides-public' && currentCatalog.presentationId
+        ? 'slides'
+        : 'catalog';
+    const loadId =
+      loadKind === 'slides'
+        ? currentCatalog.presentationId || currentCatalog.id
+        : currentCatalog.id;
+
     rendererRef.current
-      .load(currentCatalog.id, currentCatalog.updatedAt)
+      .load(loadId, currentCatalog.updatedAt, loadKind)
       .then(async ({pages: loadedPages}) => {
         if (cancelled) return;
         setPages(loadedPages);
         setLoadingPdf(false);
 
-        // Immediately render first two pages for zero-wait cover view
         const firstBatch = loadedPages.slice(0, 3).map((p) => p.pageNumber);
         await Promise.allSettled(
           firstBatch.map((num) => rendererRef.current?.renderPage(num, 'standard')),
@@ -175,15 +193,20 @@ export default function App() {
         setLoadingPdf(false);
         setPdfError(
           err instanceof Error
-            ? `Không thể đọc tệp PDF: ${err.message}`
-            : 'Không thể đọc tệp PDF.',
+            ? `Không thể hiển thị catalog: ${err.message}`
+            : 'Không thể hiển thị catalog.',
         );
       });
 
     return () => {
       cancelled = true;
     };
-  }, [currentCatalog?.id, currentCatalog?.updatedAt]);
+  }, [
+    currentCatalog?.id,
+    currentCatalog?.sourceType,
+    currentCatalog?.presentationId,
+    currentCatalog?.updatedAt,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -249,7 +272,6 @@ export default function App() {
     if (manualLayout) return manualLayout;
     if (currentCatalog?.spreadMode === 'single') return 'single';
     if (currentCatalog?.spreadMode === 'spread') return 'spread';
-    // Auto: landscape PDFs look crispest as 1-page folio; portrait PDFs open as 2-page book
     const firstRatio = pages[0]?.aspectRatio ?? 0.75;
     return firstRatio > 1.05 ? 'single' : 'spread';
   }, [currentCatalog?.spreadMode, isMobileViewport, manualLayout, pages]);
@@ -260,7 +282,7 @@ export default function App() {
       setFullviewChromeVisible(true);
       if (next) {
         void appShellRef.current?.requestFullscreen?.().catch(() => {
-          // Iframe/Safari may block native Fullscreen API; CSS fullview still activates cleanly
+          // Iframe/Safari may block native Fullscreen API; CSS fullview activates cleanly
         });
       } else if (document.fullscreenElement) {
         void document.exitFullscreen?.().catch(() => {});
@@ -303,12 +325,11 @@ export default function App() {
       ref={appShellRef}
       className="app-shell-height w-full flex flex-col overflow-hidden bg-[#F6F2EB] text-[#1C1817]"
     >
-      {/* Top Bar (3-zone editorial contract; hidden when in Fullview mode) */}
+      {/* Top Bar (hidden when in Fullview mode) */}
       {!isFullview && (
         <header
           className={`h-12 md:h-16 px-3 sm:px-6 border-b flex items-center justify-between gap-4 md:gap-8 shrink-0 z-40 transition-colors duration-300 ${headerThemeClass}`}
         >
-          {/* Zone 1: Single-element Brand Wordmark */}
           <a
             href="#top"
             onClick={(e) => {
@@ -320,7 +341,6 @@ export default function App() {
             {currentCatalog?.title || "Merci's Catalog"}
           </a>
 
-          {/* Zone 2: Concise single-line navigation links */}
           <nav
             aria-label="Điều hướng xem catalog"
             className="hidden md:flex items-center gap-6 text-sm font-medium opacity-85"
@@ -350,9 +370,7 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: Primary Admin CTA (hidden in guest mode) + Mobile compact triggers */}
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-            {/* Mobile compact buttons */}
             <button
               type="button"
               onClick={() => setTocOpen(true)}
@@ -379,7 +397,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setAdminOpen(true)}
-                aria-label="Quản trị PDF"
+                aria-label="Quản trị"
                 className="min-h-[38px] md:min-h-[40px] px-3 md:px-4 py-1.5 md:py-2 rounded-lg bg-[#7B3D52] hover:bg-[#663043] text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
@@ -434,7 +452,7 @@ export default function App() {
         </button>
       )}
 
-      {/* Main Catalog Book-Flip Stage */}
+      {/* Main Catalog Stage */}
       <main className="flex-1 min-h-0 relative">
         {loadingCatalogs ? (
           <div className="w-full h-full flex flex-col items-center justify-center gap-3 bg-[#EDE6DA]">
@@ -500,14 +518,14 @@ export default function App() {
             )}
           </div>
           <div className="flex items-center gap-3 opacity-70 shrink-0 tabular-nums">
-            <span>Nhấn đúp hoặc cuộn để phóng to chi tiết</span>
+            <span>Vuốt lên xuống để chuyển trang · Cuộn hoặc nhấn đúp để phóng to</span>
             <span aria-hidden="true">·</span>
             <span>{pages.length} trang</span>
           </div>
         </footer>
       )}
 
-      {/* Drawers & Modals */}
+      {/* Drawers */}
       <TableOfContentsDrawer
         open={tocOpen}
         onClose={() => setTocOpen(false)}
@@ -524,10 +542,12 @@ export default function App() {
           open={adminOpen}
           onClose={() => setAdminOpen(false)}
           adminToken={adminToken}
-          onAuthToken={setAdminToken}
+          onAuthSuccess={(token) => setAdminToken(token)}
+          onLogout={() => setAdminToken(null)}
           catalogs={catalogs}
           activeCatalogId={activeCatalogId}
           selectedCatalogId={selectedCatalogId}
+          persistenceMode={persistenceMode}
           onSelectCatalog={(id) => {
             setSelectedCatalogId(id);
             setCurrentPage(1);
