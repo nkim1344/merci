@@ -24,6 +24,111 @@
   }
 }
 
+/* Luxury Editorial Wordmark Shimmer & Entrance */
+@keyframes wordmarkReveal {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+    letter-spacing: 0.04em;
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    letter-spacing: -0.015em;
+  }
+}
+
+@keyframes editorialSheen {
+  0%,
+  55% {
+    background-position: 120% 50%;
+  }
+  100% {
+    background-position: -40% 50%;
+  }
+}
+
+@keyframes headerSettle {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -8px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-header-settle {
+  animation: headerSettle 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.brand-wordmark {
+  display: inline-block;
+  background-size: 240% 100%;
+  background-position: 120% 50%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation:
+    wordmarkReveal 680ms cubic-bezier(0.16, 1, 0.3, 1) both,
+    editorialSheen 6.5s cubic-bezier(0.4, 0, 0.2, 1) 1.2s infinite;
+  transition: transform 280ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.brand-wordmark-light {
+  background-image: linear-gradient(
+    110deg,
+    #1c1817 0%,
+    #1c1817 38%,
+    #7b3d52 48%,
+    #b68567 52%,
+    #1c1817 62%,
+    #1c1817 100%
+  );
+}
+
+.brand-wordmark-dark {
+  background-image: linear-gradient(
+    110deg,
+    #f5efe6 0%,
+    #f5efe6 38%,
+    #e5b39b 48%,
+    #ffffff 52%,
+    #f5efe6 62%,
+    #f5efe6 100%
+  );
+}
+
+.group\/brand:hover .brand-wordmark {
+  transform: translate3d(0, -1px, 0);
+}
+
+/* Subtle metallic sheen sweep on primary CTA */
+.cta-sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.cta-sheen::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  transform: translate3d(-120%, 0, 0) skewX(-20deg);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.24) 50%,
+    transparent 100%
+  );
+  transition: transform 600ms cubic-bezier(0.16, 1, 0.3, 1);
+  pointer-events: none;
+}
+
+.cta-sheen:hover::after {
+  transform: translate3d(120%, 0, 0) skewX(-20deg);
+}
+
 /* Paper edge stacks & editorial elevation */
 .book-stack-right {
   box-shadow:
@@ -45,7 +150,24 @@
     0 4px 16px -4px rgba(10, 8, 7, 0.22);
 }
 
-/* GPU-composited Dissolve (Tan biến) transition for vertical swipe up/down */
+/* Catalog stage cinematic entrance */
+@keyframes catalogStageEnter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.972);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-catalog-enter {
+  will-change: transform, opacity;
+  animation: catalogStageEnter 640ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* GPU-composited Depth-Scale Dissolve (Tan biến) transition for vertical swipe up/down */
 @keyframes dissolveOutNext {
   0% {
     opacity: 1;
@@ -53,14 +175,14 @@
   }
   100% {
     opacity: 0;
-    transform: translate3d(0, -18px, 0) scale(0.976);
+    transform: translate3d(0, -22px, 0) scale(0.968);
   }
 }
 
 @keyframes dissolveInNext {
   0% {
     opacity: 0;
-    transform: translate3d(0, 18px, 0) scale(1.016);
+    transform: translate3d(0, 22px, 0) scale(1.022);
   }
   100% {
     opacity: 1;
@@ -75,14 +197,14 @@
   }
   100% {
     opacity: 0;
-    transform: translate3d(0, 18px, 0) scale(0.976);
+    transform: translate3d(0, 22px, 0) scale(0.968);
   }
 }
 
 @keyframes dissolveInPrev {
   0% {
     opacity: 0;
-    transform: translate3d(0, -18px, 0) scale(1.016);
+    transform: translate3d(0, -22px, 0) scale(1.022);
   }
   100% {
     opacity: 1;
@@ -92,30 +214,40 @@
 
 .animate-dissolve-out-next {
   will-change: transform, opacity;
-  animation: dissolveOutNext 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: dissolveOutNext 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .animate-dissolve-in-next {
   will-change: transform, opacity;
-  animation: dissolveInNext 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: dissolveInNext 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .animate-dissolve-out-prev {
   will-change: transform, opacity;
-  animation: dissolveOutPrev 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: dissolveOutPrev 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .animate-dissolve-in-prev {
   will-change: transform, opacity;
-  animation: dissolveInPrev 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: dissolveInPrev 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .animate-header-settle,
+  .brand-wordmark,
+  .animate-catalog-enter,
   .animate-dissolve-out-next,
   .animate-dissolve-in-next,
   .animate-dissolve-out-prev,
   .animate-dissolve-in-prev {
     animation: none !important;
+  }
+  .brand-wordmark {
+    color: inherit;
+    background: none;
+  }
+  .cta-sheen::after {
+    display: none;
   }
 }
 

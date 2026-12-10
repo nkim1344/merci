@@ -328,7 +328,7 @@ export default function App() {
       {/* Top Bar (hidden when in Fullview mode) */}
       {!isFullview && (
         <header
-          className={`h-12 md:h-16 px-3 sm:px-6 border-b flex items-center justify-between gap-4 md:gap-8 shrink-0 z-40 transition-colors duration-300 ${headerThemeClass}`}
+          className={`h-12 md:h-16 px-3 sm:px-6 border-b flex items-center justify-between gap-4 md:gap-8 shrink-0 z-40 transition-colors duration-300 animate-header-settle ${headerThemeClass}`}
         >
           <a
             href="#top"
@@ -336,9 +336,20 @@ export default function App() {
               e.preventDefault();
               setCurrentPage(1);
             }}
-            className="font-editorial text-lg sm:text-2xl font-semibold tracking-tight whitespace-nowrap truncate max-w-[180px] sm:max-w-xs shrink-0"
+            className="group/brand relative inline-flex flex-col justify-center whitespace-nowrap shrink-0 max-w-[200px] sm:max-w-xs active:scale-[0.98] transition-transform duration-200"
           >
-            {currentCatalog?.title || "Merci's Catalog"}
+            <span
+              key={currentCatalog?.title || 'default'}
+              className={`font-editorial text-lg sm:text-2xl font-semibold tracking-tight truncate brand-wordmark ${
+                backdrop === 'dark' ? 'brand-wordmark-dark' : 'brand-wordmark-light'
+              }`}
+            >
+              {currentCatalog?.title || "Merci's Catalog"}
+            </span>
+            <span
+              aria-hidden="true"
+              className="h-[1.5px] w-full origin-left scale-x-0 group-hover/brand:scale-x-100 transition-transform duration-500 ease-[cubic-bezier(0.16,1,0.3,1)] bg-gradient-to-r from-[#7B3D52] via-[#B68567] to-transparent"
+            />
           </a>
 
           <nav
@@ -348,7 +359,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setTocOpen(true)}
-              className="hover:opacity-100 hover:underline underline-offset-4 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
+              className="relative py-1 hover:opacity-100 transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer after:content-[''] after:absolute after:left-0 after:bottom-0 after:h-[1.5px] after:w-full after:bg-current after:origin-left after:scale-x-0 hover:after:scale-x-100 after:transition-transform after:duration-300 after:ease-[cubic-bezier(0.16,1,0.3,1)]"
             >
               Mục lục
             </button>
@@ -356,7 +367,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setBackdrop((b) => (b === 'warm' ? 'dark' : 'warm'))}
-              className="hover:opacity-100 hover:underline underline-offset-4 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
+              className="relative py-1 hover:opacity-100 transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer after:content-[''] after:absolute after:left-0 after:bottom-0 after:h-[1.5px] after:w-full after:bg-current after:origin-left after:scale-x-0 hover:after:scale-x-100 after:transition-transform after:duration-300 after:ease-[cubic-bezier(0.16,1,0.3,1)]"
             >
               {backdrop === 'warm' ? 'Nền tối' : 'Nền sáng'}
             </button>
@@ -364,7 +375,7 @@ export default function App() {
             <button
               type="button"
               onClick={toggleFullview}
-              className="hover:opacity-100 hover:underline underline-offset-4 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
+              className="relative py-1 hover:opacity-100 transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer after:content-[''] after:absolute after:left-0 after:bottom-0 after:h-[1.5px] after:w-full after:bg-current after:origin-left after:scale-x-0 hover:after:scale-x-100 after:transition-transform after:duration-300 after:ease-[cubic-bezier(0.16,1,0.3,1)]"
             >
               Toàn màn hình
             </button>
@@ -375,7 +386,7 @@ export default function App() {
               type="button"
               onClick={() => setTocOpen(true)}
               aria-label="Mục lục trang"
-              className="md:hidden min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg hover:bg-black/5 cursor-pointer"
+              className="md:hidden min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg hover:bg-black/5 active:scale-95 transition-transform cursor-pointer"
             >
               <LayoutGrid className="w-4 h-4" />
             </button>
@@ -384,7 +395,7 @@ export default function App() {
               type="button"
               onClick={() => setBackdrop((b) => (b === 'warm' ? 'dark' : 'warm'))}
               aria-label="Đổi ánh sáng nền"
-              className="md:hidden min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg hover:bg-black/5 cursor-pointer"
+              className="md:hidden min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg hover:bg-black/5 active:scale-95 transition-transform cursor-pointer"
             >
               {backdrop === 'warm' ? (
                 <Moon className="w-4 h-4" />
@@ -398,7 +409,7 @@ export default function App() {
                 type="button"
                 onClick={() => setAdminOpen(true)}
                 aria-label="Quản trị"
-                className="min-h-[38px] md:min-h-[40px] px-3 md:px-4 py-1.5 md:py-2 rounded-lg bg-[#7B3D52] hover:bg-[#663043] text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                className="cta-sheen min-h-[38px] md:min-h-[40px] px-3 md:px-4 py-1.5 md:py-2 rounded-lg bg-[#7B3D52] hover:bg-[#663043] active:scale-[0.97] text-white text-xs font-medium inline-flex items-center gap-1.5 transition-all duration-200 shadow-xs hover:shadow-sm cursor-pointer whitespace-nowrap shrink-0"
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
                 <span>Quản trị</span>

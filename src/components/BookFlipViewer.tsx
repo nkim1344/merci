@@ -946,18 +946,18 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
           isZoomed ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
         }`}
       >
-        {/* Ambient Blurred Page-Matched Backdrop (Dual-slot smooth crossfade) */}
+        {/* Ambient Blurred & Translucent Page-Matched Backdrop (Dual-slot crossfade) */}
         <div className="absolute inset-0 overflow-hidden pointer-events-none" aria-hidden="true">
           {ambientLayerA && (
             <img
               src={ambientLayerA}
               alt=""
               referrerPolicy="no-referrer"
-              className={`absolute inset-0 w-full h-full object-cover scale-125 blur-[64px] saturate-[1.35] transition-opacity duration-700 ease-out ${
+              className={`absolute inset-0 w-full h-full object-cover scale-[1.08] blur-[22px] sm:blur-[26px] saturate-[1.18] transition-opacity duration-700 ease-out ${
                 activeAmbientSlot === 'A'
                   ? backdrop === 'dark'
-                    ? 'opacity-45'
-                    : 'opacity-75'
+                    ? 'opacity-70'
+                    : 'opacity-90'
                   : 'opacity-0'
               }`}
             />
@@ -967,30 +967,31 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
               src={ambientLayerB}
               alt=""
               referrerPolicy="no-referrer"
-              className={`absolute inset-0 w-full h-full object-cover scale-125 blur-[64px] saturate-[1.35] transition-opacity duration-700 ease-out ${
+              className={`absolute inset-0 w-full h-full object-cover scale-[1.08] blur-[22px] sm:blur-[26px] saturate-[1.18] transition-opacity duration-700 ease-out ${
                 activeAmbientSlot === 'B'
                   ? backdrop === 'dark'
-                    ? 'opacity-45'
-                    : 'opacity-75'
+                    ? 'opacity-70'
+                    : 'opacity-90'
                   : 'opacity-0'
               }`}
             />
           )}
-          {/* Harmonizing atmospheric scrim */}
+          {/* Translucent frosted glass layer */}
           <div
-            className={`absolute inset-0 transition-colors duration-500 ${
+            className={`absolute inset-0 backdrop-blur-md transition-colors duration-500 ${
               backdrop === 'dark'
-                ? 'bg-[#120F0E]/60'
-                : 'bg-[#F5EFE6]/32'
+                ? 'bg-[#120F0E]/42'
+                : 'bg-[#FAF7F2]/24'
             }`}
           />
+          {/* Subtle glass reflection & soft vignette */}
           <div
             className="absolute inset-0"
             style={{
               background:
                 backdrop === 'dark'
-                  ? 'radial-gradient(circle at 50% 50%, transparent 35%, rgba(10,8,7,0.58) 100%)'
-                  : 'radial-gradient(circle at 50% 50%, transparent 45%, rgba(28,24,23,0.18) 100%)',
+                  ? 'linear-gradient(135deg, rgba(255,255,255,0.08) 0%, rgba(255,255,255,0.01) 48%, rgba(255,255,255,0.05) 100%), radial-gradient(circle at 50% 50%, transparent 32%, rgba(10,8,7,0.48) 100%)'
+                  : 'linear-gradient(135deg, rgba(255,255,255,0.28) 0%, rgba(255,255,255,0.06) 50%, rgba(255,255,255,0.18) 100%), radial-gradient(circle at 50% 50%, transparent 45%, rgba(28,24,23,0.14) 100%)',
             }}
           />
         </div>
@@ -1000,12 +1001,16 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
           ref={zoomLayerRef}
           className="relative flex items-center justify-center will-change-transform"
         >
-          {renderBookCanvas()}
+          {!loadingPdf && !pdfError && totalPages > 0 ? (
+            <div className="animate-catalog-enter">{renderBookCanvas()}</div>
+          ) : (
+            renderBookCanvas()
+          )}
         </div>
 
-        {/* Desktop Vertical Up/Down Page Controls (when zoom = 1) */}
+        {/* Desktop Vertical Up/Down Page Controls & Progress Rail (when zoom = 1) */}
         {!loadingPdf && totalPages > 1 && !isZoomed && chromeVisible && (
-          <div className="hidden sm:flex flex-col gap-2.5 absolute right-3 lg:right-5 top-1/2 -translate-y-1/2 z-30">
+          <div className="hidden sm:flex flex-col items-center gap-3 absolute right-3 lg:right-5 top-1/2 -translate-y-1/2 z-30">
             <button
               type="button"
               onClick={(e) => {
@@ -1015,18 +1020,32 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
               disabled={!canGoPrev}
               aria-label="Trang trước (vuốt xuống)"
               title="Trang trước"
-              className={`w-11 h-11 rounded-full flex items-center justify-center transition-all border backdrop-blur-md ${
+              className={`w-11 h-11 rounded-full flex items-center justify-center transition-all duration-200 border backdrop-blur-xl ${
                 !canGoPrev
                   ? 'opacity-25 cursor-not-allowed'
-                  : 'opacity-85 hover:opacity-100 hover:scale-105 cursor-pointer'
+                  : 'opacity-90 hover:opacity-100 hover:-translate-y-0.5 hover:scale-105 active:scale-95 cursor-pointer'
               } ${
                 backdrop === 'dark'
-                  ? 'bg-[#241F1D]/80 border-white/15 text-[#F5EFE6]'
-                  : 'bg-[#FAF7F2]/85 border-stone-300/80 text-[#1C1817] shadow-md'
+                  ? 'bg-[#241F1D]/65 border-white/20 text-[#F5EFE6]'
+                  : 'bg-[#FAF7F2]/65 border-white/60 text-[#1C1817] shadow-md'
               }`}
             >
               <ChevronUp className="w-5 h-5" />
             </button>
+
+            <div
+              aria-hidden="true"
+              className={`w-[3px] h-16 rounded-full overflow-hidden backdrop-blur-sm ${
+                backdrop === 'dark' ? 'bg-white/15' : 'bg-black/12'
+              }`}
+            >
+              <div
+                className="w-full rounded-full bg-[#7B3D52] transition-all duration-500 ease-[cubic-bezier(0.16,1,0.3,1)]"
+                style={{
+                  height: `${Math.max(14, (currentPage / Math.max(1, totalPages)) * 100)}%`,
+                }}
+              />
+            </div>
 
             <button
               type="button"
@@ -1037,14 +1056,14 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
               disabled={!canGoNext}
               aria-label="Trang sau (vuốt lên)"
               title="Trang sau"
-              className={`w-11 h-11 rounded-full flex items-center justify-center transition-all border backdrop-blur-md ${
+              className={`w-11 h-11 rounded-full flex items-center justify-center transition-all duration-200 border backdrop-blur-xl ${
                 !canGoNext
                   ? 'opacity-25 cursor-not-allowed'
-                  : 'opacity-85 hover:opacity-100 hover:scale-105 cursor-pointer'
+                  : 'opacity-90 hover:opacity-100 hover:translate-y-0.5 hover:scale-105 active:scale-95 cursor-pointer'
               } ${
                 backdrop === 'dark'
-                  ? 'bg-[#241F1D]/80 border-white/15 text-[#F5EFE6]'
-                  : 'bg-[#FAF7F2]/85 border-stone-300/80 text-[#1C1817] shadow-md'
+                  ? 'bg-[#241F1D]/65 border-white/20 text-[#F5EFE6]'
+                  : 'bg-[#FAF7F2]/65 border-white/60 text-[#1C1817] shadow-md'
               }`}
             >
               <ChevronDown className="w-5 h-5" />
@@ -1055,10 +1074,10 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
         {/* Zoom hint while zoomed */}
         {isZoomed && chromeVisible && (
           <div
-            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs border backdrop-blur-md pointer-events-auto ${
+            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs border backdrop-blur-xl pointer-events-auto ${
               backdrop === 'dark'
-                ? 'bg-[#241F1D]/85 border-white/15 text-[#F5EFE6]'
-                : 'bg-[#FAF7F2]/90 border-stone-300 text-[#1C1817] shadow-sm'
+                ? 'bg-[#241F1D]/68 border-white/20 text-[#F5EFE6]'
+                : 'bg-[#FAF7F2]/70 border-white/60 text-[#1C1817] shadow-sm'
             }`}
           >
             <Hand className="w-3.5 h-3.5 opacity-75" />
@@ -1088,10 +1107,10 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
         }`}
       >
         <div
-          className={`flex items-center justify-between gap-2 px-3 sm:px-6 h-12 border-t backdrop-blur-md ${
+          className={`flex items-center justify-between gap-2 px-3 sm:px-6 h-12 border-t backdrop-blur-xl ${
             backdrop === 'dark'
-              ? 'bg-[#1D1917]/88 border-white/10 text-[#F5EFE6]'
-              : 'bg-[#FAF7F2]/88 border-stone-200/80 text-[#1C1817]'
+              ? 'bg-[#1D1917]/70 border-white/15 text-[#F5EFE6]'
+              : 'bg-[#FAF7F2]/72 border-white/50 text-[#1C1817]'
           }`}
         >
           <div className="flex items-center gap-1 sm:gap-2">

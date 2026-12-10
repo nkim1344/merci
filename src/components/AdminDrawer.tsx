@@ -1,4 +1,5 @@
 import React, {useCallback, useEffect, useState} from 'react';
+import {AnimatePresence, motion, MotionConfig} from 'motion/react';
 import {
   AlertTriangle,
   Check,
@@ -141,8 +142,6 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     setEditSpreadMode(currentCatalog.spreadMode);
     setSlidesInput(currentCatalog.googleSlidesUrl || '');
   }, [currentCatalog]);
-
-  if (!open) return null;
 
   const isAuthenticated = Boolean(adminToken && adminStatus?.authenticated);
   const isFirstRunSetup = Boolean(
@@ -554,16 +553,27 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
         : 'Đang lưu cục bộ. Để không bị mất dữ liệu khi redeploy trên Render, hãy gắn thêm PostgreSQL miễn phí (biến DATABASE_URL) hoặc đặt biến DEFAULT_SLIDES_URL trong Environment của Render.';
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
-      <div
-        className="fixed inset-0 bg-black/50 backdrop-blur-xs"
-        onClick={onClose}
-        aria-hidden="true"
-      />
-      <aside
-        aria-label="Quản trị catalog"
-        className="relative z-10 w-full max-w-lg bg-[#FAF7F2] text-[#1C1817] h-full flex flex-col border-l border-stone-200 shadow-2xl"
-      >
+    <MotionConfig reducedMotion="user">
+      <AnimatePresence>
+        {open && (
+          <div className="fixed inset-0 z-50 flex justify-end">
+            <motion.div
+              initial={{opacity: 0}}
+              animate={{opacity: 1}}
+              exit={{opacity: 0}}
+              transition={{duration: 0.24, ease: 'easeOut'}}
+              className="fixed inset-0 bg-black/50 backdrop-blur-xs"
+              onClick={onClose}
+              aria-hidden="true"
+            />
+            <motion.aside
+              initial={{x: '100%'}}
+              animate={{x: 0}}
+              exit={{x: '100%'}}
+              transition={{duration: 0.38, ease: [0.16, 1, 0.3, 1]}}
+              aria-label="Quản trị catalog"
+              className="relative z-10 w-full max-w-lg bg-[#FAF7F2] text-[#1C1817] h-full flex flex-col border-l border-stone-200 shadow-2xl"
+            >
         {/* Header */}
         <div className="flex items-center justify-between gap-3 px-6 py-4 border-b border-stone-200">
           <div className="min-w-0">
@@ -1106,7 +1116,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
             </div>
           )}
         </div>
-      </aside>
-    </div>
+            </motion.aside>
+          </div>
+        )}
+      </AnimatePresence>
+    </MotionConfig>
   );
 };
