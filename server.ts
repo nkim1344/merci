@@ -5,11 +5,8 @@ import dotenv from 'dotenv';
 import express from 'express';
 import type {NextFunction, Request, Response} from 'express';
 import multer from 'multer';
-import pg from 'pg';
 
 dotenv.config();
-
-const {Pool} = pg;
 
 const PORT = 3000;
 const DATA_DIR = process.env.DATA_DIR?.trim()
@@ -67,7 +64,14 @@ interface AdminCredentialFile {
   claimedAt: string;
 }
 
-let pgPool: pg.Pool | null = null;
+interface PgPoolLike {
+  query: (
+    text: string,
+    params?: unknown[],
+  ) => Promise<{rows: Array<Record<string, unknown>>}>;
+}
+
+let pgPool: PgPoolLike | null = null;
 let persistenceMode: PersistenceMode = process.env.DATA_DIR?.trim() ? 'disk' : 'local';
 let cachedStore: CatalogStore | null = null;
 let cachedAdmin: AdminCredentialFile | null = null;
@@ -212,15 +216,20 @@ async function initPersistence(): Promise<void> {
   const dbUrl = process.env.DATABASE_URL?.trim();
   if (dbUrl) {
     try {
+      const pgModule = await import('pg');
+      const PoolCtor = pgModule.Pool ?? pgModule.default?.Pool;
+      if (!PoolCtor) {
+        throw new Error('pg.Pool export unavailable');
+      }
       const isLocal =
         dbUrl.includes('localhost') ||
         dbUrl.includes('127.0.0.1') ||
         dbUrl.includes('sslmode=disable');
-      pgPool = new Pool({
+      pgPool = new PoolCtor({
         connectionString: dbUrl,
         ssl: isLocal ? undefined : {rejectUnauthorized: false},
         max: 5,
-      });
+      }) as PgPoolLike;
       await pgPool.query(`
         CREATE TABLE IF NOT EXISTS app_kv (
           key TEXT PRIMARY KEY,
