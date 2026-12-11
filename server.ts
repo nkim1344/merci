@@ -618,6 +618,12 @@ async function startServer() {
     return fetchAndStoreSlidesPdf(presentationId, cachePath);
   }
 
+  // Instant healthcheck endpoint for Render & uptime monitors
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ok: true, persistenceMode, uptime: Math.round(process.uptime())});
+  });
+
   // Admin status
   app.get('/api/admin/status', (req: Request, res: Response) => {
     const configuredViaEnv = getEnvPasscode().length > 0;
@@ -1375,7 +1381,15 @@ async function startServer() {
     app.use(
       express.static(distDir, {
         index: false,
-        maxAge: '7d',
+        setHeaders: (res, filePath) => {
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (filePath.endsWith(`${path.sep}sw.js`)) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+          }
+        },
       }),
     );
     app.get('*', (_req: Request, res: Response) => {

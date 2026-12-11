@@ -2,6 +2,11 @@ import './polyfills';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import type {PDFDocumentLoadingTask, PDFDocumentProxy} from 'pdfjs-dist/legacy/build/pdf.mjs';
+import {
+  readCachedCatalogSnapshot,
+  writeCachedCatalogPagesMeta,
+  writeCachedRenderedPage,
+} from './catalogCache';
 import type {PdfPageInfo} from '../types';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -133,9 +138,11 @@ interface QueuedRenderTask {
 export class PdfCatalogRenderer {
   private loadingTask: PDFDocumentLoadingTask | null = null;
   private doc: PDFDocumentProxy | null = null;
+  private loadPromise: Promise<{numPages: number; pages: PdfPageInfo[]}> | null = null;
   private cache = new Map<string, string>();
   private inFlight = new Map<string, Promise<string>>();
   private pageInfos: PdfPageInfo[] = [];
+  private activeCacheKey: string | null = null;
   private destroyed = false;
 
   // Priority concurrency queue so active page renders immediately before background thumbnails
@@ -175,74 +182,133 @@ export class PdfCatalogRenderer {
     }
   }
 
+  async hydrateFromCache(cacheKey: string): Promise<PdfPageInfo[] | null> {
+    this.destroy();
+    this.destroyed = false;
+    this.activeCacheKey = cacheKey;
+
+    const snapshot = await readCachedCatalogSnapshot(cacheKey);
+    if (this.destroyed || !snapshot) return null;
+
+    let hasStandardPageOne = false;
+    for (const item of snapshot.pageBlobs) {
+      const key = `${item.pageNumber}:${item.tier}`;
+      if (!this.cache.has(key)) {
+        this.cache.set(key, URL.createObjectURL(item.blob));
+      }
+      if (item.pageNumber === 1 && item.tier === 'standard') {
+        hasStandardPageOne = true;
+      }
+    }
+
+    if (!hasStandardPageOne) {
+      return null;
+    }
+
+    this.pageInfos = snapshot.pages;
+    return snapshot.pages;
+  }
+
   async load(
     sourceId: string,
     updatedAt: string,
     sourceKind: 'catalog' | 'slides' = 'catalog',
+    cacheKey?: string,
+    preserveHydratedCache = false,
   ): Promise<{numPages: number; pages: PdfPageInfo[]}> {
-    this.destroy();
-    this.destroyed = false;
-
-    const basePrefix =
-      sourceKind === 'slides'
-        ? `/api/slides/${encodeURIComponent(sourceId)}`
-        : `/api/catalogs/${encodeURIComponent(sourceId)}`;
-
-    const metaRes = await fetch(
-      `${basePrefix}/pdf-meta?v=${encodeURIComponent(updatedAt)}`,
-      {cache: 'no-store'},
-    );
-    if (!metaRes.ok) {
-      const errJson = (await metaRes.json().catch(() => ({}))) as {error?: string};
-      throw new Error(errJson.error || `Máy chủ phản hồi lỗi (${metaRes.status})`);
-    }
-    const meta = (await metaRes.json()) as {size: number};
-    if (this.destroyed) {
-      throw new Error('Renderer destroyed');
-    }
-
-    let loadingTask: PDFDocumentLoadingTask;
-    if (meta.size > DIRECT_PDF_LIMIT_BYTES) {
-      const transport = new ChunkedPdfRangeTransport(meta.size, basePrefix, updatedAt);
-      loadingTask = pdfjsLib.getDocument({
-        range: transport,
-        rangeChunkSize: 512 * 1024,
-        disableStream: true,
-        disableAutoFetch: true,
-      });
+    if (!preserveHydratedCache) {
+      this.destroy();
     } else {
-      const url = `${basePrefix}/pdf?v=${encodeURIComponent(updatedAt)}`;
-      loadingTask = pdfjsLib.getDocument({
-        url,
-        withCredentials: false,
-      });
+      // Tear down any previous PDF loading task without revoking hydrated page Blob URLs
+      this.destroyed = true;
+      this.renderQueue = [];
+      this.activeRenderCount = 0;
+      this.inFlight.clear();
+      if (this.doc) {
+        void this.doc.cleanup().catch(() => {});
+        this.doc = null;
+      }
+      if (this.loadingTask) {
+        void this.loadingTask.destroy().catch(() => {});
+        this.loadingTask = null;
+      }
     }
+    this.destroyed = false;
+    const resolvedCacheKey = cacheKey || `${sourceKind}:${sourceId}:${updatedAt}`;
+    this.activeCacheKey = resolvedCacheKey;
 
-    this.loadingTask = loadingTask;
-    const doc = await loadingTask.promise;
-    if (this.destroyed) {
-      await loadingTask.destroy();
-      throw new Error('Renderer destroyed');
+    const job = (async () => {
+      const basePrefix =
+        sourceKind === 'slides'
+          ? `/api/slides/${encodeURIComponent(sourceId)}`
+          : `/api/catalogs/${encodeURIComponent(sourceId)}`;
+
+      const metaRes = await fetch(
+        `${basePrefix}/pdf-meta?v=${encodeURIComponent(updatedAt)}`,
+        {cache: 'no-store'},
+      );
+      if (!metaRes.ok) {
+        const errJson = (await metaRes.json().catch(() => ({}))) as {error?: string};
+        throw new Error(errJson.error || `Máy chủ phản hồi lỗi (${metaRes.status})`);
+      }
+      const meta = (await metaRes.json()) as {size: number};
+      if (this.destroyed) {
+        throw new Error('Renderer destroyed');
+      }
+
+      let loadingTask: PDFDocumentLoadingTask;
+      if (meta.size > DIRECT_PDF_LIMIT_BYTES) {
+        const transport = new ChunkedPdfRangeTransport(meta.size, basePrefix, updatedAt);
+        loadingTask = pdfjsLib.getDocument({
+          range: transport,
+          rangeChunkSize: 512 * 1024,
+          disableStream: true,
+          disableAutoFetch: true,
+        });
+      } else {
+        const url = `${basePrefix}/pdf?v=${encodeURIComponent(updatedAt)}`;
+        loadingTask = pdfjsLib.getDocument({
+          url,
+          withCredentials: false,
+        });
+      }
+
+      this.loadingTask = loadingTask;
+      const doc = await loadingTask.promise;
+      if (this.destroyed) {
+        await loadingTask.destroy();
+        throw new Error('Renderer destroyed');
+      }
+
+      this.doc = doc;
+
+      // Fast-path: Inspect ONLY page 1 immediately instead of sequentially blocking across all N pages
+      const firstPage = await doc.getPage(1);
+      const firstViewport = firstPage.getViewport({scale: 1});
+      const firstAspect = firstViewport.width / Math.max(1, firstViewport.height);
+
+      const infos: PdfPageInfo[] = [];
+      for (let i = 1; i <= doc.numPages; i++) {
+        infos.push({
+          pageNumber: i,
+          width: firstViewport.width,
+          height: firstViewport.height,
+          aspectRatio: firstAspect,
+        });
+      }
+      this.pageInfos = infos;
+      void writeCachedCatalogPagesMeta(resolvedCacheKey, infos);
+      return {numPages: doc.numPages, pages: infos};
+    })();
+
+    this.loadPromise = job;
+    try {
+      return await job;
+    } finally {
+      if (this.loadPromise === job) {
+        this.loadPromise = null;
+      }
     }
-
-    this.doc = doc;
-
-    // Fast-path: Inspect ONLY page 1 immediately instead of sequentially blocking across all N pages
-    const firstPage = await doc.getPage(1);
-    const firstViewport = firstPage.getViewport({scale: 1});
-    const firstAspect = firstViewport.width / Math.max(1, firstViewport.height);
-
-    const infos: PdfPageInfo[] = [];
-    for (let i = 1; i <= doc.numPages; i++) {
-      infos.push({
-        pageNumber: i,
-        width: firstViewport.width,
-        height: firstViewport.height,
-        aspectRatio: firstAspect,
-      });
-    }
-    this.pageInfos = infos;
-    return {numPages: doc.numPages, pages: infos};
   }
 
   getPageInfo(pageNumber: number): PdfPageInfo | undefined {
@@ -258,16 +324,28 @@ export class PdfCatalogRenderer {
     tier: RenderTier,
     priorityOverride?: number,
   ): Promise<string> {
+    if (this.destroyed) {
+      throw new Error('PDF renderer destroyed');
+    }
+
+    const key = `${pageNumber}:${tier}`;
+    const existing = this.cache.get(key);
+    if (existing) return existing;
+
+    if (!this.doc && this.loadPromise) {
+      try {
+        await this.loadPromise;
+      } catch {
+        throw new Error('PDF document not loaded');
+      }
+    }
+
     if (this.destroyed || !this.doc) {
       throw new Error('PDF document not loaded');
     }
     if (pageNumber < 1 || pageNumber > this.doc.numPages) {
       throw new Error(`Invalid page number: ${pageNumber}`);
     }
-
-    const key = `${pageNumber}:${tier}`;
-    const existing = this.cache.get(key);
-    if (existing) return existing;
 
     const pending = this.inFlight.get(key);
     if (pending) return pending;
@@ -330,6 +408,9 @@ export class PdfCatalogRenderer {
 
       const objectUrl = URL.createObjectURL(blob);
       this.cache.set(key, objectUrl);
+      if (this.activeCacheKey && (tier === 'standard' || tier === 'thumb')) {
+        void writeCachedRenderedPage(this.activeCacheKey, pageNumber, tier, blob);
+      }
       return objectUrl;
     });
 
@@ -343,6 +424,7 @@ export class PdfCatalogRenderer {
 
   destroy(): void {
     this.destroyed = true;
+    this.loadPromise = null;
     this.renderQueue = [];
     this.activeRenderCount = 0;
     for (const url of this.cache.values()) {

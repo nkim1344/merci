@@ -808,11 +808,13 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
     if (loadingPdf) {
       return (
         <div className="flex flex-col items-center justify-center gap-4 px-6 text-center">
-          <div className="w-10 h-10 rounded-full border-2 border-stone-300 border-t-[#7B3D52] animate-spin" />
+          <div className="w-8 h-8 rounded-full border-[1.5px] border-stone-400/50 border-t-[#7B3D52] animate-spin" />
           <div>
-            <p className="font-editorial text-2xl font-medium">Đang chuẩn bị ấn phẩm</p>
-            <p className="text-sm opacity-75 mt-1">
-              Đang tải các trang catalog với độ phân giải cao…
+            <p className="font-editorial text-2xl font-medium tracking-tight">
+              Đang mở ấn phẩm
+            </p>
+            <p className="text-xs opacity-70 mt-1">
+              Lần đầu tải sẽ lưu đệm để những lần sau mở tức thì…
             </p>
           </div>
         </div>
@@ -946,18 +948,28 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
           isZoomed ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
         }`}
       >
-        {/* Ambient Blurred & Translucent Page-Matched Backdrop (Dual-slot crossfade) */}
+        {/* Modern-Vintage Ambient Blurred & Translucent Page-Matched Backdrop */}
         <div className="absolute inset-0 overflow-hidden pointer-events-none" aria-hidden="true">
+          {/* Base warm archival tone (visible even before first page renders) */}
+          <div
+            className={`absolute inset-0 transition-colors duration-500 ${
+              backdrop === 'dark'
+                ? 'bg-[radial-gradient(ellipse_at_20%_20%,#2A1F1D_0%,#151110_55%,#0D0A09_100%)]'
+                : 'bg-[radial-gradient(ellipse_at_22%_18%,#F5ECE0_0%,#EAE0D2_54%,#DDD0BE_100%)]'
+            }`}
+          />
+
+          {/* Blurred & recognizable current catalog page crossfade */}
           {ambientLayerA && (
             <img
               src={ambientLayerA}
               alt=""
               referrerPolicy="no-referrer"
-              className={`absolute inset-0 w-full h-full object-cover scale-[1.08] blur-[22px] sm:blur-[26px] saturate-[1.18] transition-opacity duration-700 ease-out ${
+              className={`absolute inset-0 w-full h-full object-cover scale-[1.09] blur-[22px] sm:blur-[26px] saturate-[1.08] sepia-[0.08] transition-opacity duration-700 ease-out ${
                 activeAmbientSlot === 'A'
                   ? backdrop === 'dark'
-                    ? 'opacity-70'
-                    : 'opacity-90'
+                    ? 'opacity-65'
+                    : 'opacity-86'
                   : 'opacity-0'
               }`}
             />
@@ -967,33 +979,84 @@ export const BookFlipViewer: React.FC<BookFlipViewerProps> = ({
               src={ambientLayerB}
               alt=""
               referrerPolicy="no-referrer"
-              className={`absolute inset-0 w-full h-full object-cover scale-[1.08] blur-[22px] sm:blur-[26px] saturate-[1.18] transition-opacity duration-700 ease-out ${
+              className={`absolute inset-0 w-full h-full object-cover scale-[1.09] blur-[22px] sm:blur-[26px] saturate-[1.08] sepia-[0.08] transition-opacity duration-700 ease-out ${
                 activeAmbientSlot === 'B'
                   ? backdrop === 'dark'
-                    ? 'opacity-70'
-                    : 'opacity-90'
+                    ? 'opacity-65'
+                    : 'opacity-86'
                   : 'opacity-0'
               }`}
             />
           )}
-          {/* Translucent frosted glass layer */}
+
+          {/* Slow-drifting modern-vintage gallery light washes (compositor-only) */}
+          <div
+            className="animate-vintage-orb-a absolute -top-1/4 -left-1/5 w-[72vw] h-[72vw] max-w-[780px] max-h-[780px] rounded-full blur-3xl mix-blend-soft-light"
+            style={{
+              background:
+                backdrop === 'dark'
+                  ? 'radial-gradient(circle, rgba(224,174,142,0.42) 0%, rgba(162,93,112,0.16) 48%, transparent 72%)'
+                  : 'radial-gradient(circle, rgba(255,244,228,0.68) 0%, rgba(216,174,145,0.28) 52%, transparent 74%)',
+            }}
+          />
+          <div
+            className="animate-vintage-orb-b absolute -bottom-1/4 -right-1/5 w-[68vw] h-[68vw] max-w-[740px] max-h-[740px] rounded-full blur-3xl mix-blend-soft-light"
+            style={{
+              background:
+                backdrop === 'dark'
+                  ? 'radial-gradient(circle, rgba(168,94,116,0.38) 0%, rgba(182,134,98,0.14) 50%, transparent 74%)'
+                  : 'radial-gradient(circle, rgba(196,136,150,0.28) 0%, rgba(235,214,186,0.34) 48%, transparent 72%)',
+            }}
+          />
+
+          {/* Translucent frosted glass veil */}
           <div
             className={`absolute inset-0 backdrop-blur-md transition-colors duration-500 ${
-              backdrop === 'dark'
-                ? 'bg-[#120F0E]/42'
-                : 'bg-[#FAF7F2]/24'
+              backdrop === 'dark' ? 'bg-[#14100E]/44' : 'bg-[#FBF6EE]/24'
             }`}
           />
-          {/* Subtle glass reflection & soft vignette */}
+
+          {/* Diagonal golden-hour gallery sunbeam sweep */}
+          <div
+            className="animate-vintage-sunbeam absolute -inset-x-1/4 -inset-y-1/4"
+            style={{
+              background:
+                backdrop === 'dark'
+                  ? 'linear-gradient(118deg, transparent 22%, rgba(236,198,164,0.06) 44%, rgba(255,245,232,0.09) 50%, rgba(236,198,164,0.04) 56%, transparent 76%)'
+                  : 'linear-gradient(118deg, transparent 20%, rgba(255,250,240,0.24) 43%, rgba(255,255,255,0.36) 50%, rgba(244,226,204,0.18) 57%, transparent 78%)',
+            }}
+          />
+
+          {/* 35mm archival paper & film grain texture */}
+          <div
+            className={`vintage-film-grain absolute inset-0 ${
+              backdrop === 'dark'
+                ? 'opacity-[0.065] mix-blend-overlay'
+                : 'opacity-[0.048] mix-blend-multiply'
+            }`}
+          />
+
+          {/* Glass reflection & soft vintage vignette */}
           <div
             className="absolute inset-0"
             style={{
               background:
                 backdrop === 'dark'
-                  ? 'linear-gradient(135deg, rgba(255,255,255,0.08) 0%, rgba(255,255,255,0.01) 48%, rgba(255,255,255,0.05) 100%), radial-gradient(circle at 50% 50%, transparent 32%, rgba(10,8,7,0.48) 100%)'
-                  : 'linear-gradient(135deg, rgba(255,255,255,0.28) 0%, rgba(255,255,255,0.06) 50%, rgba(255,255,255,0.18) 100%), radial-gradient(circle at 50% 50%, transparent 45%, rgba(28,24,23,0.14) 100%)',
+                  ? 'linear-gradient(135deg, rgba(255,245,235,0.07) 0%, rgba(255,255,255,0.01) 46%, rgba(235,205,180,0.05) 100%), radial-gradient(circle at 50% 50%, transparent 34%, rgba(8,6,5,0.62) 100%)'
+                  : 'linear-gradient(135deg, rgba(255,252,246,0.28) 0%, rgba(255,255,255,0.05) 50%, rgba(245,232,216,0.18) 100%), radial-gradient(circle at 50% 50%, transparent 46%, rgba(44,32,26,0.19) 100%)',
             }}
           />
+
+          {/* Subtle archival hairline gallery passe-partout frame */}
+          {!isFullview && (
+            <div
+              className={`hidden sm:block absolute inset-3 lg:inset-4 rounded-xl border transition-colors duration-500 ${
+                backdrop === 'dark'
+                  ? 'border-[#F5EFE6]/[0.07]'
+                  : 'border-[#4A352D]/[0.07]'
+              }`}
+            />
+          )}
         </div>
 
         {/* Zoom & Pan Transform Layer (driven directly by rAF at 60/120fps) */}

@@ -12,6 +12,7 @@ import {AdminDrawer} from './components/AdminDrawer';
 import {BookFlipViewer} from './components/BookFlipViewer';
 import {TableOfContentsDrawer} from './components/TableOfContentsDrawer';
 import {PdfCatalogRenderer} from './lib/pdfService';
+import {readCachedCatalogList, writeCachedCatalogList} from './lib/catalogCache';
 import type {
   CatalogListResponse,
   CatalogMeta,
@@ -52,13 +53,31 @@ export default function App() {
   const initialParams = useMemo(() => readUrlParams(), []);
   const isGuestMode = initialParams.isGuestMode;
 
-  const [catalogs, setCatalogs] = useState<CatalogMeta[]>([]);
-  const [activeCatalogId, setActiveCatalogId] = useState<string>('');
-  const [persistenceMode, setPersistenceMode] = useState<'postgres' | 'disk' | 'local'>('local');
-  const [selectedCatalogId, setSelectedCatalogId] = useState<string>(
-    initialParams.catalogParam || '',
+  const initialCachedList = useMemo(() => readCachedCatalogList(), []);
+
+  const [catalogs, setCatalogs] = useState<CatalogMeta[]>(
+    () => initialCachedList?.catalogs ?? [],
   );
-  const [loadingCatalogs, setLoadingCatalogs] = useState(true);
+  const [activeCatalogId, setActiveCatalogId] = useState<string>(
+    () => initialCachedList?.activeCatalogId ?? '',
+  );
+  const [persistenceMode, setPersistenceMode] = useState<'postgres' | 'disk' | 'local'>(
+    () => initialCachedList?.persistenceMode ?? 'local',
+  );
+  const [selectedCatalogId, setSelectedCatalogId] = useState<string>(() => {
+    if (initialParams.catalogParam) return initialParams.catalogParam;
+    if (initialCachedList) {
+      const candidate = initialCachedList.activeCatalogId;
+      if (initialCachedList.catalogs.some((c) => c.id === candidate)) {
+        return candidate;
+      }
+      return initialCachedList.catalogs[0]?.id ?? '';
+    }
+    return '';
+  });
+  const [loadingCatalogs, setLoadingCatalogs] = useState(
+    () => !initialCachedList,
+  );
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
   // PDF / Google Slides rendering state
@@ -105,9 +124,16 @@ export default function App() {
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
   }, [isFullview]);
 
+  const hasCatalogsRef = useRef(catalogs.length > 0);
+  useEffect(() => {
+    hasCatalogsRef.current = catalogs.length > 0;
+  }, [catalogs.length]);
+
   const fetchCatalogs = useCallback(
     async (preferredId?: string) => {
-      setLoadingCatalogs(true);
+      if (!hasCatalogsRef.current) {
+        setLoadingCatalogs(true);
+      }
       setCatalogError(null);
       try {
         let data: CatalogListResponse;
@@ -122,6 +148,7 @@ export default function App() {
           }
           data = (await res.json()) as CatalogListResponse;
         }
+        writeCachedCatalogList(data);
         setCatalogs(data.catalogs);
         setActiveCatalogId(data.activeCatalogId);
         if (data.persistenceMode) {
@@ -135,9 +162,11 @@ export default function App() {
           return exists ? candidate : data.activeCatalogId;
         });
       } catch (err) {
-        setCatalogError(
-          err instanceof Error ? err.message : 'Lỗi kết nối khi tải catalog.',
-        );
+        if (!hasCatalogsRef.current) {
+          setCatalogError(
+            err instanceof Error ? err.message : 'Lỗi kết nối khi tải catalog.',
+          );
+        }
       } finally {
         setLoadingCatalogs(false);
       }
@@ -176,12 +205,6 @@ export default function App() {
       rendererRef.current.destroy();
     }
 
-    setLoadingPdf(true);
-    setPdfError(null);
-    setPages([]);
-    setCurrentPage(1);
-    setManualLayout(null);
-
     const loadKind: 'slides' | 'catalog' =
       currentCatalog.sourceType === 'slides-public' && currentCatalog.presentationId
         ? 'slides'
@@ -190,44 +213,85 @@ export default function App() {
       loadKind === 'slides'
         ? currentCatalog.presentationId || currentCatalog.id
         : currentCatalog.id;
+    const cacheKey = `${currentCatalog.id}:${loadKind}:${loadId}:${currentCatalog.updatedAt}`;
 
-    rendererRef.current
-      .load(loadId, currentCatalog.updatedAt, loadKind)
-      .then(async ({pages: loadedPages}) => {
+    setPdfError(null);
+    setCurrentPage(1);
+    setManualLayout(null);
+
+    const run = async () => {
+      const renderer = rendererRef.current;
+      if (!renderer) return;
+
+      // Instant hydration from IndexedDB snapshot so returning visitors skip waiting completely
+      const hydratedPages = await renderer.hydrateFromCache(cacheKey);
+      if (cancelled) return;
+
+      if (hydratedPages && hydratedPages.length > 0) {
+        setPages(hydratedPages);
+        setLoadingPdf(false);
+        setRenderTick((t) => t + 1);
+      } else {
+        setLoadingPdf(true);
+        setPages([]);
+      }
+
+      try {
+        const {pages: loadedPages} = await renderer.load(
+          loadId,
+          currentCatalog.updatedAt,
+          loadKind,
+          cacheKey,
+          Boolean(hydratedPages && hydratedPages.length > 0),
+        );
         if (cancelled) return;
+
         setPages(loadedPages);
         setLoadingPdf(false);
 
         if (loadedPages.length > 0) {
-          // Priority 1: paint Page 1 immediately without waiting on subsequent pages
-          await rendererRef.current?.renderPage(1, 'standard', 1);
-          if (!cancelled) {
-            setRenderTick((t) => t + 1);
+          if (!renderer.getCachedUrl(1, 'standard')) {
+            await renderer.renderPage(1, 'standard', 1);
+            if (!cancelled) setRenderTick((t) => t + 1);
           }
 
-          // Background warm-up for Pages 2-3 and initial thumbnails
-          const nextPages = loadedPages.slice(1, 3).map((p) => p.pageNumber);
-          nextPages.forEach((num) => {
-            void rendererRef.current?.renderPage(num, 'standard', 12).then(() => {
-              if (!cancelled) setRenderTick((t) => t + 1);
-            });
+          // Background warm-up for Pages 2-4 and initial thumbnails
+          loadedPages.slice(1, 4).forEach((p) => {
+            if (!renderer.getCachedUrl(p.pageNumber, 'standard')) {
+              void renderer
+                .renderPage(p.pageNumber, 'standard', 12)
+                .then(() => {
+                  if (!cancelled) setRenderTick((t) => t + 1);
+                })
+                .catch(() => {});
+            }
           });
-          loadedPages.slice(0, 4).forEach((p) => {
-            void rendererRef.current?.renderPage(p.pageNumber, 'thumb', 35).then(() => {
-              if (!cancelled) setRenderTick((t) => t + 1);
-            });
+          loadedPages.slice(0, 6).forEach((p) => {
+            if (!renderer.getCachedUrl(p.pageNumber, 'thumb')) {
+              void renderer
+                .renderPage(p.pageNumber, 'thumb', 35)
+                .then(() => {
+                  if (!cancelled) setRenderTick((t) => t + 1);
+                })
+                .catch(() => {});
+            }
           });
         }
-      })
-      .catch((err) => {
+      } catch (err) {
         if (cancelled) return;
-        setLoadingPdf(false);
-        setPdfError(
-          err instanceof Error
-            ? `Không thể hiển thị catalog: ${err.message}`
-            : 'Không thể hiển thị catalog.',
-        );
-      });
+        // Keep hydrated snapshot visible if offline / Render waking slowly
+        if (!hydratedPages || hydratedPages.length === 0) {
+          setLoadingPdf(false);
+          setPdfError(
+            err instanceof Error
+              ? `Không thể hiển thị catalog: ${err.message}`
+              : 'Không thể hiển thị catalog.',
+          );
+        }
+      }
+    };
+
+    void run();
 
     return () => {
       cancelled = true;
@@ -267,14 +331,20 @@ export default function App() {
     pageNumbers.forEach((pageNum, idx) => {
       const priority = idx === 0 ? 2 : 12 + idx;
       if (!renderer.getCachedUrl(pageNum, 'standard')) {
-        void renderer.renderPage(pageNum, 'standard', priority).then(() => {
-          setRenderTick((t) => t + 1);
-        });
+        void renderer
+          .renderPage(pageNum, 'standard', priority)
+          .then(() => {
+            setRenderTick((t) => t + 1);
+          })
+          .catch(() => {});
       }
       if (wantHiRes && !renderer.getCachedUrl(pageNum, 'hiRes')) {
-        void renderer.renderPage(pageNum, 'hiRes', idx === 0 ? 1 : 8 + idx).then(() => {
-          setRenderTick((t) => t + 1);
-        });
+        void renderer
+          .renderPage(pageNum, 'hiRes', idx === 0 ? 1 : 8 + idx)
+          .then(() => {
+            setRenderTick((t) => t + 1);
+          })
+          .catch(() => {});
       }
     });
   }, []);
@@ -291,9 +361,12 @@ export default function App() {
     if (!renderer) return;
     pageNumbers.forEach((pageNum) => {
       if (!renderer.getCachedUrl(pageNum, 'thumb')) {
-        void renderer.renderPage(pageNum, 'thumb').then(() => {
-          setRenderTick((t) => t + 1);
-        });
+        void renderer
+          .renderPage(pageNum, 'thumb')
+          .then(() => {
+            setRenderTick((t) => t + 1);
+          })
+          .catch(() => {});
       }
     });
   }, []);
