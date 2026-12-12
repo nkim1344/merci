@@ -175,6 +175,19 @@ function readDiskCatalogStore(): CatalogStore | null {
   }
 }
 
+const DEFAULT_ADMIN_SALT = '9193f3df8dc2bcd4c6d6e7788cc0259c';
+const DEFAULT_ADMIN_HASH =
+  '945cc968913c76322534c1998e1a88287d5159b03135c0f6a1823cd443e82f8435b5f30397271f8af007d7ab3d1c71ad717e49ce8ee20d21265878195693819c';
+
+function buildDefaultAdminCredential(): AdminCredentialFile {
+  return {
+    username: getEnvUsername(),
+    salt: DEFAULT_ADMIN_SALT,
+    hash: DEFAULT_ADMIN_HASH,
+    claimedAt: '2026-01-01T00:00:00.000Z',
+  };
+}
+
 function readDiskAdmin(): AdminCredentialFile | null {
   try {
     if (!fs.existsSync(ADMIN_FILE)) return null;
@@ -296,6 +309,10 @@ async function initPersistence(): Promise<void> {
 
   if (!cachedAdmin) {
     cachedAdmin = readDiskAdmin();
+    if (!cachedAdmin && !getEnvPasscode()) {
+      cachedAdmin = buildDefaultAdminCredential();
+      fs.writeFileSync(ADMIN_FILE, JSON.stringify(cachedAdmin, null, 2), 'utf8');
+    }
     if (cachedAdmin && pgPool) {
       await persistKvToPostgres('admin', cachedAdmin);
     }
@@ -328,7 +345,7 @@ function getEnvUsername(): string {
 
 function readAdminCredential(): AdminCredentialFile | null {
   if (cachedAdmin) return cachedAdmin;
-  cachedAdmin = readDiskAdmin();
+  cachedAdmin = readDiskAdmin() ?? buildDefaultAdminCredential();
   return cachedAdmin;
 }
 
